@@ -1,0 +1,132 @@
+/**
+ * How a line is laid out when the value is wider or narrower than its placeholder.
+ *
+ * - `auto`: detected from the text box (Canva and similar tools) or from the page. Lines centered on
+ *   the page or in their box stay centered; everything else grows to the right.
+ * - `start`: the beginning of the line stays where it is and the text grows to the right.
+ * - `center`: the line stays centered on its original center.
+ * - `end`: the end of the line stays where it is and the text grows to the left.
+ */
+export type Alignment = 'auto' | 'start' | 'center' | 'end';
+
+/** The alignment actually applied to a line, after `auto` was resolved. */
+export type ResolvedAlignment = Exclude<Alignment, 'auto'>;
+
+/**
+ * Which font wrote a value.
+ *
+ * - `original`: the font embedded in the template, because it already had every character.
+ * - `custom`: a font given in {@link FillOptions.fonts} or {@link FillOptions.fallbackFont}.
+ * - `standard`: Helvetica, used as a last resort.
+ */
+export type FontSource = 'original' | 'custom' | 'standard';
+
+/**
+ * What to do with a placeholder that has no value.
+ *
+ * - `keep`: leave the placeholder text in the document.
+ * - `remove`: erase the placeholder and close the gap it leaves.
+ * - `throw`: reject with a {@link PdfPlaceholdersError} whose code is `MISSING_VALUE`.
+ */
+export type MissingValueBehavior = 'keep' | 'remove' | 'throw';
+
+/** The bytes of a PDF file. A Node.js `Buffer` is a `Uint8Array`, so it is accepted as is. */
+export type PdfInput = Uint8Array | ArrayBuffer;
+
+/**
+ * Values to write, by placeholder key. Keys are matched without the delimiters and ignoring spaces,
+ * so `'Student Name'`, `'StudentName'` and `'[Student Name]'` all fill `[Student Name]`.
+ * Entries that are `null` or `undefined` are treated as missing.
+ */
+export type PlaceholderValues = Record<string, string | number | null | undefined>;
+
+/** Options for {@link PdfTemplate.load}. */
+export interface LoadOptions {
+  /**
+   * Text that opens and closes a placeholder.
+   * @defaultValue `['[', ']']`
+   * @example `['{{', '}}']`
+   */
+  delimiters?: readonly [open: string, close: string];
+}
+
+/** Options for {@link PdfTemplate.fill}. */
+export interface FillOptions {
+  /**
+   * Font files (TTF or OTF) by the name of the template font they stand for, as reported by
+   * {@link PdfTemplate.placeholders}. Used when the font embedded in the template lacks a character
+   * of the value. Only the characters actually written are embedded.
+   * @example `{ 'Montserrat-SemiBold': await readFile('Montserrat-SemiBold.ttf') }`
+   */
+  fonts?: Record<string, Uint8Array | ArrayBuffer>;
+  /** Font file (TTF or OTF) used when neither the template font nor {@link FillOptions.fonts} can write a value. */
+  fallbackFont?: Uint8Array | ArrayBuffer;
+  /**
+   * Line alignment for every placeholder, or a map by placeholder key.
+   * @defaultValue `'auto'`
+   * @example `{ 'Total': 'end' }`
+   */
+  align?: Alignment | Record<string, Alignment>;
+  /**
+   * Share of the page width, between 0 and 1, that a line may take before the value is scaled down to fit.
+   * @defaultValue `0.9`
+   */
+  maxWidthRatio?: number;
+  /**
+   * What to do with placeholders that have no value.
+   * @defaultValue `'keep'`
+   */
+  onMissing?: MissingValueBehavior;
+}
+
+/** A placeholder found in a template. */
+export interface PlaceholderInfo {
+  /** The key used to fill it: the text between the delimiters, without spaces. */
+  key: string;
+  /** The placeholder as it appears in the document, such as `[Student Name]`. */
+  label: string;
+  /** Zero-based page index. */
+  page: number;
+  /** Horizontal position of the start of the placeholder, in PDF points from the left edge. */
+  x: number;
+  /** Vertical position of the baseline, in PDF points from the bottom edge. */
+  y: number;
+  /** Name of the template font, as expected by {@link FillOptions.fonts}. */
+  fontName: string;
+  /** Font size in PDF points. */
+  fontSize: number;
+}
+
+/** A placeholder written by {@link PdfTemplate.fill}. */
+export interface ReplacedPlaceholder {
+  /** The placeholder key. */
+  key: string;
+  /** Zero-based page index. */
+  page: number;
+  /** Which font wrote the value. */
+  font: FontSource;
+  /** The alignment applied to the line. */
+  alignment: ResolvedAlignment;
+  /** Size factor applied to the value so the line fits. `1` means the original size. */
+  scale: number;
+}
+
+/** What happened while filling a template. */
+export interface FillReport {
+  /** Every placeholder that received a value, in document order. */
+  replaced: ReplacedPlaceholder[];
+  /** Keys of placeholders found in the template without a value. */
+  missingValues: string[];
+  /** Keys given in the values that match no placeholder, often a typo. */
+  unusedValues: string[];
+  /** Human readable notes about the template or the result, safe to show to end users. */
+  warnings: string[];
+}
+
+/** The result of {@link PdfTemplate.fill} and {@link fillPdf}. */
+export interface FillResult {
+  /** The filled PDF. */
+  pdf: Uint8Array;
+  /** What was replaced, missing or unused. */
+  report: FillReport;
+}

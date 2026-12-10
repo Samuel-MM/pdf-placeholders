@@ -1,0 +1,13 @@
+.env
+.env.*
+.npmrc
+node_modules/
+dist/
+out/
+coverage/
+*.tgz
+.DS_Store
+test/fixtures/private/
+.claude/
+scripts/hero/*.pdf
+scripts/hero/*.png

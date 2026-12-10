@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm smoke
+      - run: pnpm check:package
+      - if: matrix.node == 24
+        run: pnpm pack --pack-destination packed
+      - if: matrix.node == 24
+        uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: packed/*.tgz
+
+  runtime:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [18, 20]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: packed
+      - name: Install the packed library in an empty project
+        run: |
+          mkdir consumer
+          cp scripts/smoke.mjs scripts/smoke.cjs test/fixtures/pdflib-basic.pdf consumer/
+          cd consumer
+          npm init -y
+          npm install ../packed/*.tgz
+      - working-directory: consumer
+        run: node smoke.mjs pdflib-basic.pdf && node smoke.cjs pdflib-basic.pdf

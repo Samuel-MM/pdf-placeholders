@@ -1,0 +1,200 @@
+# pdf-placeholders
+
+[![npm version](https://img.shields.io/npm/v/pdf-placeholders.svg)](https://www.npmjs.com/package/pdf-placeholders)
+[![CI](https://github.com/Samuel-MM/pdf-placeholders/actions/workflows/ci.yml/badge.svg)](https://github.com/Samuel-MM/pdf-placeholders/actions/workflows/ci.yml)
+[![license](https://img.shields.io/github/license/Samuel-MM/pdf-placeholders.svg)](LICENSE)
+
+**Find and replace text in PDF templates with Node.js and TypeScript.** pdf-placeholders fills `[placeholders]` in an existing PDF **in place**: the background, images, fonts and layout of the template stay exactly as they were, and no white box is drawn over gradients or photos.
+
+![A PDF certificate template with [Full Name] and the generated PDF with the name filled in place](https://raw.githubusercontent.com/Samuel-MM/pdf-placeholders/main/docs/hero.png)
+
+Design a template anywhere (Canva, Word, Google Docs, Figma, Illustrator, LibreOffice, a browser), type `[Student Name]` where the value should go, export it as a regular PDF and generate personalized documents from your server. Certificates, diplomas, invoices, contracts, badges, tickets and letters, in bulk. No Acrobat form fields, no paid SDK, no headless browser, no native dependencies.
+
+## Why
+
+Most PDF libraries cannot edit text that is already on a page. They can only draw new content on top of it, so "replacing" a placeholder means painting a rectangle over it and writing the new text. On a gradient, a photo or a pattern, the rectangle shows.
+
+pdf-placeholders rewrites the page content itself. It finds the characters of the placeholder, removes them, and writes the new value in the same spot, using the original font, size and color whenever possible. Nothing is painted over the background, because nothing needs to be hidden.
+
+## Install
+
+```sh
+npm install pdf-placeholders
+```
+
+Node.js 18 or newer. Works with ESM and CommonJS, and ships its own type definitions.
+
+## Quick start
+
+```ts
+import { readFile, writeFile } from 'node:fs/promises';
+import { fillPdf } from 'pdf-placeholders';
+
+const template = await readFile('certificate.pdf');
+
+const { pdf, report } = await fillPdf(template, {
+  'Student Name': 'Maria Clara Souza',
+  'Course': 'Advanced English',
+  'Date': 'December 9, 2026',
+});
+
+await writeFile('maria.pdf', pdf);
+console.log(report.replaced);
+```
+
+Keys match the text between the delimiters. Spacing is ignored, so `Student Name`, `StudentName` and `[Student Name]` all match `[ Student Name ]`. Matching is case sensitive.
+
+## Generating many documents
+
+Load the template once and fill it as many times as needed. Every call returns a new, independent PDF, and calls can run in parallel.
+
+```ts
+import { PdfTemplate } from 'pdf-placeholders';
+
+const template = await PdfTemplate.load(await readFile('certificate.pdf'));
+
+for (const student of students) {
+  const { pdf } = await template.fill({ 'Student Name': student.name, 'Course': student.course });
+  await writeFile(`${student.id}.pdf`, pdf);
+}
+```
+
+## Inspecting a template
+
+Useful to validate an uploaded template before saving it.
+
+```ts
+const template = await PdfTemplate.load(bytes);
+
+template.placeholders();
+// [{ key: 'StudentName', label: '[Student Name]', page: 0, x: 255.9, y: 325.7, fontName: 'Montserrat-SemiBold', fontSize: 38 }, ...]
+
+template.warnings;
+// ['Page 1 has no selectable text. If the template was exported with text converted to outlines, its placeholders cannot be found.']
+```
+
+## Fonts
+
+A template PDF usually carries only the characters it uses. A template that says `[Student Name]` has no `M`, `q` or `ç` in its embedded font, so writing `Maria Conceição` may need more than the template offers. For every placeholder the library picks, in order:
+
+1. **The template font**, when it already has every character of the value.
+2. **A font you provide** under the template font name, given in `fonts`. Only the characters used are embedded.
+3. **`fallbackFont`**, if you provide one.
+4. **Helvetica**, as a last resort.
+
+The `report` tells which one was used for each placeholder (`original`, `custom` or `standard`). Font names come from `template.placeholders()`.
+
+```ts
+await template.fill(values, {
+  fonts: {
+    'Montserrat-SemiBold': await readFile('fonts/Montserrat-SemiBold.ttf'),
+    'Montserrat-Regular': await readFile('fonts/Montserrat-Regular.ttf'),
+  },
+  fallbackFont: await readFile('fonts/NotoSans-Regular.ttf'),
+});
+```
+
+Most templates made in Canva or Google Docs use fonts from [Google Fonts](https://fonts.google.com), which are free to embed.
+
+## Options
+
+### `PdfTemplate.load(input, options?)`
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `delimiters` | `[open, close]` | `['[', ']']` | Text that marks a placeholder, for example `['{{', '}}']`. |
+
+`input` can be a `Uint8Array`, a `Buffer` or an `ArrayBuffer`.
+
+### `template.fill(values, options?)`
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `fonts` | `Record<string, Uint8Array \| ArrayBuffer>` | `{}` | Font files (TTF or OTF) by the name of the template font they stand for. |
+| `fallbackFont` | `Uint8Array \| ArrayBuffer` | none | Font used when neither the template font nor `fonts` can write a value. |
+| `align` | `'auto' \| 'start' \| 'center' \| 'end'`, or a map by placeholder key | `'auto'` | How the line is laid out when the value is longer or shorter than the placeholder. `auto` detects it from the text box or the page. |
+| `maxWidthRatio` | `number` | `0.9` | Share of the page width a line may take before the value is scaled down to fit. |
+| `onMissing` | `'keep' \| 'remove' \| 'throw'` | `'keep'` | What to do with placeholders that have no value. |
+
+`values` maps placeholder keys to strings or numbers. `null` and `undefined` count as missing.
+
+`fillPdf(input, values, options?)` takes the options of both methods and does load and fill in one call.
+
+### Result
+
+```ts
+{
+  pdf: Uint8Array,
+  report: {
+    replaced: [{ key, page, font: 'original' | 'custom' | 'standard', alignment, scale }],
+    missingValues: string[],
+    unusedValues: string[],
+    warnings: string[],
+  }
+}
+```
+
+## Errors
+
+Every error thrown by the library is a `PdfPlaceholdersError` with a `code` and a message that can be shown to end users.
+
+| Code | When |
+|---|---|
+| `INVALID_PDF` | The file is not a PDF or is damaged. |
+| `ENCRYPTED_PDF` | The PDF is password protected. |
+| `MISSING_GLYPHS` | No available font can write a value (for example, Chinese text with only Helvetica available). |
+| `MISSING_VALUE` | `onMissing: 'throw'` and a placeholder has no value. |
+| `INVALID_OPTIONS` | An option has an invalid value. |
+
+```ts
+import { PdfPlaceholdersError } from 'pdf-placeholders';
+
+try {
+  await template.fill(values, { onMissing: 'throw' });
+} catch (error) {
+  if (error instanceof PdfPlaceholdersError && error.code === 'MISSING_VALUE') {
+    console.log(error.message);
+  }
+}
+```
+
+## How it works
+
+1. The page content (including nested form XObjects, which Canva uses for every text box) is parsed into drawing operations.
+2. The text state is replayed to know the exact position, font and Unicode value of every character. Ligatures such as `ﬁ` are normalized so they still match.
+3. Placeholders are found in the reconstructed text, even when they are split across many operations or every character is positioned on its own.
+4. The characters of the placeholder are removed from their operations. The space they took is kept, so nothing else on the page moves.
+5. The value is written at the same baseline, with the same color, letter spacing and transparency. When the value is longer or shorter, the rest of the line moves with it and centered lines stay centered.
+
+The page is never rendered, so there is no canvas, no native dependency and no headless browser. It runs on [pdf-lib](https://github.com/Hopding/pdf-lib) for reading and writing the file and [fontkit](https://github.com/foliojs/fontkit) for embedding fonts.
+
+## Tested with
+
+PDFs exported by Canva, Google Chrome (Skia), Inkscape (cairo), LibreOffice and pdf-lib, covering Type0/Identity-H fonts, simple TrueType fonts, Type 3 fonts, the 14 standard fonts, ligatures, nested form XObjects and per-character positioning.
+
+## Performance
+
+Median time per document and peak memory over 30 runs, compared with the overlay approach (find the text with pdf.js, render the page with a canvas to sample the background color, then draw a box and the new text with pdf-lib). Node.js 24, Linux.
+
+| Template | Overlay | pdf-placeholders |
+|---|---|---|
+| pdf-lib, standard font | 19 ms, 487 MB | **4 ms, 151 MB** |
+| Text boxes (form XObjects), subset fonts | 28 ms, 439 MB | **9 ms, 147 MB** |
+| Chrome, gradient background | 129 ms, 554 MB | **26 ms, 216 MB** |
+| Inkscape, gradient background | 35 ms, 558 MB | **20 ms, 199 MB** |
+| LibreOffice, gradient background | 85 ms, 479 MB | **34 ms, 266 MB** |
+
+Most of the time goes into embedding fonts and saving the file. Parsed font files are cached, so the first document is slower than the next ones. Run `pnpm bench` to reproduce.
+
+## Limitations
+
+- A placeholder must sit on a single line. Values are not wrapped onto new lines; they are scaled down to fit instead.
+- Kerning pairs are not applied to the new text.
+- Right alignment is detected only inside text boxes (form XObjects). Elsewhere, use `align: { key: 'end' }`.
+- Text converted to outlines (shapes) cannot be found. `template.warnings` reports pages without selectable text.
+- Password protected PDFs are rejected.
+- Node.js only for now.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: "Titulo"; src: url("file:///usr/share/fonts/opentype/urw-base35/C059-Bold.otf"); }
+  @font-face { font-family: "Corpo"; src: url("file:///usr/share/fonts/truetype/lato/Lato-Regular.ttf"); }
+  @font-face { font-family: "Corpo"; font-weight: 700; src: url("file:///usr/share/fonts/truetype/lato/Lato-Bold.ttf"); }
+  @page { size: 297mm 210mm; margin: 0; }
+  html, body { margin: 0; padding: 0; }
+  .folha {
+    position: relative; width: 297mm; height: 210mm; overflow: hidden;
+    background:
+      radial-gradient(circle at 15% 20%, rgba(255, 196, 120, 0.85), transparent 45%),
+      radial-gradient(circle at 85% 80%, rgba(120, 200, 255, 0.8), transparent 50%),
+      linear-gradient(120deg, #1d2b64 0%, #6a3093 45%, #f8cdda 100%);
+    font-family: "Corpo"; color: #fff;
+  }
+  .ilustracao { position: absolute; inset: 0; }
+  .conteudo { position: absolute; inset: 0; text-align: center; }
+  .rotulo { position: absolute; top: 30mm; width: 100%; font-size: 14pt; letter-spacing: 4pt; text-transform: uppercase; }
+  .titulo { position: absolute; top: 42mm; width: 100%; font-family: "Titulo"; font-size: 34pt; }
+  .certifica { position: absolute; top: 72mm; width: 100%; font-size: 14pt; }
+  .nome { position: absolute; top: 84mm; width: 100%; font-family: "Titulo"; font-size: 38pt; color: #ffe8a3; }
+  .frase { position: absolute; top: 118mm; width: 100%; font-size: 15pt; letter-spacing: 0.4pt; }
+  .frase b { font-weight: 700; color: #ffe8a3; }
+  .codigo { position: absolute; bottom: 14mm; right: 18mm; font-size: 10pt; color: #1d2b64; }
+</style>
+</head>
+<body>
+<div class="folha">
+  <svg class="ilustracao" viewBox="0 0 297 210" preserveAspectRatio="none">
+    <defs>
+      <linearGradient id="onda" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0" stop-color="#ffffff" stop-opacity="0.05"/>
+        <stop offset="1" stop-color="#ffffff" stop-opacity="0.35"/>
+      </linearGradient>
+      <pattern id="listras" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+        <rect width="2" height="4" fill="#ffffff" fill-opacity="0.18"/>
+      </pattern>
+    </defs>
+    <path d="M0 150 C 60 120, 110 190, 170 160 S 260 120, 297 140 L 297 210 L 0 210 Z" fill="url(#onda)"/>
+    <path d="M0 175 C 70 150, 140 210, 210 180 S 280 165, 297 175 L 297 210 L 0 210 Z" fill="#ffffff" fill-opacity="0.25"/>
+    <circle cx="148" cy="92" r="34" fill="url(#listras)"/>
+    <circle cx="40" cy="40" r="18" fill="none" stroke="#ffffff" stroke-opacity="0.4" stroke-width="0.6"/>
+    <circle cx="262" cy="36" r="11" fill="#ffe8a3" fill-opacity="0.35"/>
+  </svg>
+  <div class="conteudo">
+    <div class="rotulo">Escola de Idiomas Horizonte</div>
+    <div class="titulo">Certificado de Conclusão</div>
+    <div class="certifica">Certificamos que</div>
+    <div class="nome">[Nome do Aluno]</div>
+    <div class="frase">concluiu o curso <b>[Nome do Curso]</b> em [Data de Conclusão], com carga horária de 60 horas.</div>
+    <div class="codigo">Código: [Código de Verificação]</div>
+  </div>
+</div>
+</body>
+</html>

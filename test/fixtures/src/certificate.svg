@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="842" height="595" viewBox="0 0 842 595">
+  <defs>
+    <linearGradient id="fundo" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0f3443"/>
+      <stop offset="0.5" stop-color="#34e89e"/>
+      <stop offset="1" stop-color="#f9d423"/>
+    </linearGradient>
+    <radialGradient id="brilho" cx="0.5" cy="0.45" r="0.5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="842" height="595" fill="url(#fundo)"/>
+  <ellipse cx="421" cy="260" rx="330" ry="150" fill="url(#brilho)"/>
+  <path d="M0 470 Q 210 380 421 470 T 842 450 L 842 595 L 0 595 Z" fill="#0f3443" fill-opacity="0.35"/>
+  <g fill="#ffffff" fill-opacity="0.25">
+    <polygon points="60,60 80,100 40,100"/>
+    <polygon points="780,70 800,110 760,110"/>
+    <polygon points="720,500 740,540 700,540"/>
+  </g>
+  <text x="421" y="120" text-anchor="middle" font-family="Lato" font-weight="bold" font-size="40" fill="#0f3443">Certificado</text>
+  <text x="421" y="200" text-anchor="middle" font-family="Lato" font-size="18" fill="#0f3443">Conferimos a</text>
+  <text x="421" y="265" text-anchor="middle" font-family="Lato" font-style="italic" font-size="44" fill="#ffffff">[Nome do Aluno]</text>
+  <text x="421" y="330" text-anchor="middle" font-family="Lato" font-size="18" fill="#0f3443">o certificado do curso [Nome do Curso], concluído em [Data de Conclusão].</text>
+  <text x="80" y="560" font-family="Lato" font-size="12" fill="#ffffff">Verificação: [Código de Verificação]</text>
+</svg>

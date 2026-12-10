@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Certificate template</title>
+<style>
+  @font-face { font-family: "Doc"; font-style: normal; src: url("file:///usr/share/fonts/truetype/noto/NotoSerifDisplay-Regular.ttf"); }
+  @font-face { font-family: "Doc"; font-style: italic; src: url("file:///usr/share/fonts/truetype/noto/NotoSerifDisplay-Italic.ttf"); }
+  @page { size: 297mm 210mm; margin: 0; }
+  html, body { margin: 0; padding: 0; }
+  .sheet {
+    position: relative; width: 297mm; height: 210mm; box-sizing: border-box;
+    font-family: "Doc"; color: #1d1d1b; background: #fbf8f1;
+  }
+  .frame { position: absolute; inset: 11mm; border: 0.6mm solid #1d1d1b; }
+  .frame::after { content: ""; position: absolute; inset: 1.6mm; border: 0.25mm solid #1d1d1b; }
+  .content { position: absolute; inset: 11mm; text-align: center; }
+  .org { margin-top: 24mm; font-size: 10pt; letter-spacing: 3pt; text-transform: uppercase; }
+  .title { margin-top: 9mm; font-size: 34pt; letter-spacing: 0.5pt; }
+  .lead { margin-top: 10mm; font-size: 12pt; font-style: italic; }
+  .name { margin-top: 5mm; font-size: 36pt; font-style: italic; color: #7a1f1f; }
+  .detail { margin-top: 7mm; font-size: 12pt; }
+  .signatures { position: absolute; left: 42mm; right: 42mm; bottom: 28mm; display: flex; justify-content: space-between; font-size: 10pt; text-align: center; }
+  .signatures div { width: 62mm; border-top: 0.25mm solid #1d1d1b; padding-top: 2.5mm; }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="frame"></div>
+  <div class="content">
+    <div class="org">Riverside Institute</div>
+    <div class="title">Certificate of Completion</div>
+    <div class="lead">This is to certify that</div>
+    <div class="name">[Full Name]</div>
+    <div class="detail">has successfully completed the course [Course] on [Date].</div>
+  </div>
+  <div class="signatures">
+    <div>Director of Studies</div>
+    <div>Date of issue</div>
+  </div>
+</div>
+</body>
+</html>
