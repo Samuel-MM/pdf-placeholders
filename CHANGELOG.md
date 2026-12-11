@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0
+## 0.1.1
 
-First release.
+First release. Version 0.1.0 was withdrawn before it became available, so the first published version is 0.1.1.
 
 - Replace placeholders in existing PDFs by rewriting the page content, without drawing over the background.
 - Reuse the template font when it has every character, or embed a font given by name, a fallback font, or Helvetica.
