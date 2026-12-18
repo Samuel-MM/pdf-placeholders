@@ -14,7 +14,7 @@ import {
 
 import { type Operation, type Token, bytesToken, parseContentStream, serializeContentStream } from './contentStream.js';
 import { PdfPlaceholdersError } from './errors.js';
-import { cachedFontkit, toBytes } from './fontkitCache.js';
+import { cachedFontkit, coversText, toBytes } from './fontkitCache.js';
 import { PdfFontInfo, decodeStream } from './fonts.js';
 import {
   type ContentScope,
@@ -24,7 +24,7 @@ import {
   type PlacedGlyph,
   interpretPage,
 } from './interpreter.js';
-import { type Matrix, IDENTITY, applyToPoint, invert } from './matrix.js';
+import { type Matrix, IDENTITY, applyToPoint, invert, isIdentity, multiply } from './matrix.js';
 import {
   type ResourceCategory,
   type TextRun,
@@ -35,6 +35,7 @@ import {
 } from './rewrite.js';
 import {
   type Delimiters,
+  GlyphIndex,
   type PlaceholderMatch,
   type TextLine,
   deviceMatrix,
@@ -47,6 +48,7 @@ import type {
   FillReport,
   FillResult,
   FontSource,
+  PdfWarning,
   PlaceholderInfo,
   ResolvedAlignment,
 } from './types.js';
@@ -101,7 +103,10 @@ function readPageContent(page: PDFPage): Uint8Array {
 }
 
 function formMatrix(stream: PDFStream): Matrix {
-  const matrix = stream.dict.lookup(PDFName.of('Matrix'));
+  return matrixOf(stream.dict.lookup(PDFName.of('Matrix')));
+}
+
+function matrixOf(matrix: unknown): Matrix {
   if (!(matrix instanceof PDFArray) || matrix.size() !== 6) return IDENTITY;
   return matrix.asArray().map((_, index) => {
     const item = matrix.lookup(index);
@@ -150,7 +155,7 @@ function lineAlignment(line: TextLine, page: PDFPage, requested: Alignment): Res
   const endX = Math.max(first, last);
   const fontSize = Math.abs(line.fontSize * line.frame[3]);
 
-  const textBox = line.matches[0].glyphs[0].scope.deviceBox;
+  const textBox = line.matches[0].glyphs[0].invocation.box;
   if (textBox && textBox.right - textBox.left < page.getCropBox().width * 0.98) {
     const inBox = alignmentWithin(startX, endX, textBox.left, textBox.right, Math.max(1, fontSize * 0.25));
     if (inBox) return inBox;
@@ -181,6 +186,7 @@ export class TemplateDocument {
   private readonly embeddedFonts = new Map<string, PDFFont>();
   private readonly scopeOwners = new Map<ContentScope, ScopeOwner>();
   private readonly formScopes = new Map<PDFRef, ContentScope>();
+  private readonly patternCopies = new Map<PDFDict | PDFStream, Map<string, PDFRef>>();
   private readonly pages: PageModel[];
   private consumed = false;
 
@@ -209,16 +215,23 @@ export class TemplateDocument {
     return true;
   }
 
-  warnings(): string[] {
-    const warnings: string[] = [];
-    this.pages.forEach((model, index) => {
+  warnings(): PdfWarning[] {
+    const warnings: PdfWarning[] = [];
+    this.pages.forEach((model, page) => {
       if (model.text.glyphs.length === 0) {
-        warnings.push(`Page ${index + 1} has no selectable text. If the template was exported with text converted to outlines, its placeholders cannot be found.`);
+        warnings.push({
+          code: 'NO_SELECTABLE_TEXT',
+          message: `Page ${page + 1} has no selectable text. If the template was exported with text converted to outlines, its placeholders cannot be found.`,
+          page,
+        });
       }
     });
     for (const font of this.fontCache.values()) {
       if (!font.supported) {
-        warnings.push(`The font ${font.baseName} uses an encoding that is not supported yet, so text written with it is ignored.`);
+        warnings.push({
+          code: 'UNSUPPORTED_FONT_ENCODING',
+          message: `The font ${font.baseName} uses an encoding that is not supported yet, so text written with it is ignored.`,
+        });
       }
     }
     return warnings;
@@ -247,7 +260,6 @@ export class TemplateDocument {
       loadForm: (name) => this.loadForm(xObjects, name, resources, resolveFont),
       ctmAt: new Map(),
       invocations: 0,
-      deviceBox: null,
     };
     this.scopeOwners.set(scope, owner);
     return scope;
@@ -379,6 +391,45 @@ export class TemplateDocument {
     return candidate;
   }
 
+  private importPattern(name: string, from: ContentScope, to: ContentScope, patternSpace: Matrix): string {
+    if (from === to || isIdentity(patternSpace)) return this.importResource('Pattern', name, from, to);
+    const source = this.scopeOwners.get(from)?.resources.lookup(PDFName.of('Pattern'));
+    const target = this.scopeOwners.get(to)?.resources;
+    const pattern = source instanceof PDFDict ? source.lookup(PDFName.of(name)) : undefined;
+    if (!target || !(pattern instanceof PDFDict || pattern instanceof PDFStream)) return this.importResource('Pattern', name, from, to);
+
+    const context = this.document.context;
+    const cacheKey = patternSpace.join(',');
+    let copies = this.patternCopies.get(pattern);
+    if (!copies) {
+      copies = new Map();
+      this.patternCopies.set(pattern, copies);
+    }
+    let copyRef = copies.get(cacheKey);
+    if (!copyRef) {
+      const copy = pattern.clone(context);
+      const dict = copy instanceof PDFStream ? copy.dict : copy;
+      dict.set(PDFName.of('Matrix'), context.obj([...multiply(matrixOf(dict.lookup(PDFName.of('Matrix'))), patternSpace)]));
+      copyRef = context.register(copy);
+      copies.set(cacheKey, copyRef);
+    }
+
+    let patterns = target.lookup(PDFName.of('Pattern'));
+    if (!(patterns instanceof PDFDict)) {
+      patterns = context.obj({});
+      target.set(PDFName.of('Pattern'), patterns as PDFDict);
+    }
+    const patternDict = patterns as PDFDict;
+    for (const [key, existing] of patternDict.entries()) {
+      if (existing === copyRef) return key.decodeText();
+    }
+    let index = 1;
+    while (patternDict.has(PDFName.of(`${name}_PH${index}`))) index += 1;
+    const candidate = `${name}_PH${index}`;
+    patternDict.set(PDFName.of(candidate), copyRef);
+    return candidate;
+  }
+
   private async prepareReplacement(match: PlaceholderMatch, value: string, options: FillOptions, root: ContentScope): Promise<Replacement> {
     const anchor = match.glyphs[0];
     const state = anchor.state;
@@ -398,32 +449,73 @@ export class TemplateDocument {
       };
     }
 
+    const candidates: { key: string; bytes: Uint8Array; description: string }[] = [];
     const ownFontInput = original ? options.fonts?.[original.baseName] : undefined;
-    const ownFont = ownFontInput ? toBytes(ownFontInput) : undefined;
-    const customBytes = ownFont ?? (options.fallbackFont ? toBytes(options.fallbackFont) : undefined);
-    const fontKey = ownFont ? `custom:${original?.baseName}` : customBytes ? 'custom:fallback' : 'standard';
-    let hex: Uint8Array;
+    if (original && ownFontInput) {
+      candidates.push({ key: `custom:${original.baseName}`, bytes: toBytes(ownFontInput), description: `The font given for ${original.baseName}` });
+    }
+    if (options.fallbackFont) {
+      candidates.push({ key: 'custom:fallback', bytes: toBytes(options.fallbackFont), description: 'The fallback font' });
+    }
+    for (const candidate of candidates) {
+      let covered: boolean;
+      try {
+        covered = coversText(candidate.bytes, value);
+      } catch (error) {
+        throw new PdfPlaceholdersError(
+          'INVALID_FONT',
+          `${candidate.description} could not be read. Provide a TrueType (.ttf) or OpenType (.otf) font file.`,
+          { cause: error },
+        );
+      }
+      if (!covered) continue;
+      let font: PDFFont;
+      try {
+        font = await this.embedFont(candidate.key, candidate.bytes);
+      } catch (error) {
+        throw new PdfPlaceholdersError(
+          'INVALID_FONT',
+          `${candidate.description} was read but could not be embedded in the PDF. Try another version of the font file.`,
+          { cause: error },
+        );
+      }
+      const bytes = font.encodeText(value).asBytes();
+      return {
+        match,
+        value,
+        fontResource: this.registerFont(root, font),
+        bytes,
+        glyphCount: bytes.length / 2,
+        spaceCount: 0,
+        baseWidth: (size) => font.widthOfTextAtSize(value, size),
+        fontSize: state.fontSize,
+        source: 'custom',
+      };
+    }
+
     let font: PDFFont;
+    let bytes: Uint8Array;
     try {
-      font = await this.embedFont(fontKey, customBytes ?? StandardFonts.Helvetica);
-      hex = font.encodeText(value).asBytes();
+      font = await this.embedFont('standard', StandardFonts.Helvetica);
+      bytes = font.encodeText(value).asBytes();
     } catch (error) {
       throw new PdfPlaceholdersError(
         'MISSING_GLYPHS',
-        `Could not write "${value}" in place of ${match.label}: the template font does not include every character, and no fallback font covering them was provided.`,
+        `Could not write "${value}" in place of ${match.label}: none of the available fonts includes every character of it. Provide a font that covers these characters.`,
         { cause: error },
       );
     }
+    const standard = font;
     return {
       match,
       value,
-      fontResource: this.registerFont(root, font),
-      bytes: hex,
-      glyphCount: customBytes ? hex.length / 2 : hex.length,
-      spaceCount: customBytes ? 0 : [...value].filter((char) => char === ' ').length,
-      baseWidth: (size) => font.widthOfTextAtSize(value, size),
+      fontResource: this.registerFont(root, standard),
+      bytes,
+      glyphCount: bytes.length,
+      spaceCount: [...value].filter((char) => char === ' ').length,
+      baseWidth: (size) => standard.widthOfTextAtSize(value, size),
       fontSize: state.fontSize,
-      source: customBytes ? 'custom' : 'standard',
+      source: 'standard',
     };
   }
 
@@ -463,7 +555,8 @@ export class TemplateDocument {
       });
 
       const root = model.text.scopes[0];
-      for (const line of groupMatchesIntoLines(matches, model.text.glyphs)) {
+      const index = new GlyphIndex(model.text.glyphs);
+      for (const line of groupMatchesIntoLines(matches, index)) {
         const alignment = lineAlignment(line, model.page, requestedAlignment(line, options.align));
         const replacements: Replacement[] = [];
         for (const match of line.matches) {
@@ -475,12 +568,9 @@ export class TemplateDocument {
 
         const rootEdits = editsFor(root);
         for (const run of layout.runs) {
-          const rename = (category: ResourceCategory, name: string) => this.importResource(
-            category,
-            name,
-            category === 'Font' ? run.fontScope : run.scope,
-            root,
-          );
+          const rename = (category: ResourceCategory, name: string) => (category === 'Pattern'
+            ? this.importPattern(name, run.scope, root, run.invocationCtm)
+            : this.importResource(category, name, category === 'Font' ? run.fontScope : run.scope, root));
           const block = emitRun(run, root.ctmAt.get(run.insertAfter) ?? IDENTITY, rename);
           rootEdits.insertions.set(run.insertAfter, [...(rootEdits.insertions.get(run.insertAfter) ?? []), ...block]);
         }
@@ -497,8 +587,12 @@ export class TemplateDocument {
     }
 
     for (const [scope, scopeEdits] of edits) {
-      const repeatedWarning = 'A text block of the template is drawn more than once, so every copy of it receives the same value.';
-      if (scope.invocations > 1 && !report.warnings.includes(repeatedWarning)) report.warnings.push(repeatedWarning);
+      if (scope.invocations > 1 && !report.warnings.some((warning) => warning.code === 'REPEATED_TEXT_BLOCK')) {
+        report.warnings.push({
+          code: 'REPEATED_TEXT_BLOCK',
+          message: 'A text block of the template is drawn more than once, so every copy of it receives the same value.',
+        });
+      }
       const rewritten: Operation[] = [];
       scope.operations.forEach((op, index) => {
         const removed = scopeEdits.removals.get(index);
@@ -607,6 +701,7 @@ export class TemplateDocument {
       runs.push({
         scope: anchor.scope,
         fontScope: replacement.source === 'original' ? anchor.scope : root,
+        invocationCtm: anchor.invocation.ctm,
         insertAfter: Math.max(...replacement.match.glyphs.map((glyph) => glyph.rootOp)),
         state: anchor.state,
         fontResource: replacement.fontResource,

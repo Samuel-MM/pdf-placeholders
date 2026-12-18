@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { PdfPlaceholdersError, PdfTemplate, fillPdf } from '../src/index.js';
-import { ENCRYPTED_PDF, compact, fixture, makePdf } from './helpers.js';
+import { ENCRYPTED_PDF, compact, fixture, font, makePdf } from './helpers.js';
 
 async function textOf(pdf: Uint8Array): Promise<string> {
   return compact((await PdfTemplate.load(pdf)).pageTexts().join(''));
@@ -55,7 +55,8 @@ describe('PdfTemplate', () => {
   it('reports a page without selectable text', async () => {
     const template = await PdfTemplate.load(await makePdf([]));
     expect(template.warnings).toHaveLength(1);
-    expect(template.warnings[0]).toMatch(/no selectable text/);
+    expect(template.warnings[0]).toMatchObject({ code: 'NO_SELECTABLE_TEXT', page: 0 });
+    expect(template.warnings[0].message).toMatch(/Page 1 has no selectable text/);
   });
 });
 
@@ -105,6 +106,35 @@ describe('errors', () => {
     const error = await errorOf(fillPdf(fixture('pdflib-basic.pdf'), { 'Nome do Aluno': '王小明' }));
     expect(error.code).toBe('MISSING_GLYPHS');
     expect(error.message).toContain('王小明');
+  });
+
+  it('rejects a font file that cannot be read', async () => {
+    const bytes = await makePdf([{ text: '[a]', x: 50, y: 200 }]);
+    const error = await errorOf(fillPdf(bytes, { a: '王小明' }, { fallbackFont: new TextEncoder().encode('not a font') }));
+    expect(error.code).toBe('INVALID_FONT');
+    expect(error.message).toMatch(/fallback font could not be read/);
+  });
+
+  it('moves on to the fallback font when the given font lacks a character', async () => {
+    const bytes = await makePdf([{ text: '[a]', x: 50, y: 200 }]);
+    const { pdf, report } = await fillPdf(bytes, { a: 'Ana ₽' }, {
+      fonts: { Helvetica: font('Lato-Regular.ttf') },
+      fallbackFont: font('Montserrat-Regular.ttf'),
+    });
+    expect(report.replaced[0].font).toBe('custom');
+    expect(await textOf(pdf)).toBe('Ana₽');
+  });
+
+  it('does not write characters missing from every custom font with blank boxes', async () => {
+    const bytes = await makePdf([{ text: '[a]', x: 50, y: 200 }]);
+    const error = await errorOf(fillPdf(bytes, { a: '王小明' }, { fallbackFont: font('Lato-Regular.ttf') }));
+    expect(error.code).toBe('MISSING_GLYPHS');
+  });
+
+  it('checks every kind of space when deciding whether a font can write a value', async () => {
+    const bytes = await makePdf([{ text: '[a]', x: 50, y: 200 }]);
+    const error = await errorOf(fillPdf(bytes, { a: '12\u202F345' }, { fallbackFont: font('Montserrat-Regular.ttf') }));
+    expect(error.code).toBe('MISSING_GLYPHS');
   });
 
   it('rejects invalid options', async () => {

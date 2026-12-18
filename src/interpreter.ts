@@ -33,7 +33,13 @@ export interface PlacedGlyph {
   state: GraphicsState;
   textObjectEnd: number;
   scope: ContentScope;
+  invocation: Invocation;
   rootOp: number;
+}
+
+export interface Invocation {
+  ctm: Matrix;
+  box: DeviceBox | null;
 }
 
 export type FontResolver = (resourceName: string) => PdfFontInfo | null;
@@ -57,7 +63,6 @@ export interface ContentScope {
   loadForm: (resourceName: string) => FormReference | null;
   ctmAt: Map<number, Matrix>;
   invocations: number;
-  deviceBox: DeviceBox | null;
 }
 
 function boxToDevice(bbox: [number, number, number, number], matrix: Matrix): DeviceBox {
@@ -119,7 +124,7 @@ function initialState(): GraphicsState {
 
 export function interpretPage(root: ContentScope): PageText {
   const walk: Walk = { glyphs: [], scopes: new Set(), active: new Set(), operations: 0 };
-  interpretScope(root, initialState(), walk, 0, null);
+  interpretScope(root, initialState(), walk, 0, null, { ctm: IDENTITY, box: null });
   return { glyphs: walk.glyphs, scopes: [...walk.scopes] };
 }
 
@@ -129,6 +134,7 @@ function interpretScope(
   walk: Walk,
   depth: number,
   rootOp: number | null,
+  invocation: Invocation,
 ): void {
   const { operations, resolveFont, ctmAt } = scope;
   const { glyphs } = walk;
@@ -178,6 +184,7 @@ function interpretScope(
         state,
         textObjectEnd: -1,
         scope,
+        invocation,
         rootOp: rootOp ?? -1,
       };
       glyphs.push(placed);
@@ -294,8 +301,8 @@ function interpretScope(
         const form = scope.loadForm(operands[0].raw.slice(1));
         if (form && !walk.active.has(form.scope)) {
           const formCtm = multiply(form.matrix, state.ctm);
-          if (form.bbox && !form.scope.deviceBox) form.scope.deviceBox = boxToDevice(form.bbox, formCtm);
-          interpretScope(form.scope, { ...state, ctm: formCtm }, walk, depth + 1, rootOp ?? opIndex);
+          const box = form.bbox ? boxToDevice(form.bbox, formCtm) : invocation.box;
+          interpretScope(form.scope, { ...state, ctm: formCtm }, walk, depth + 1, rootOp ?? opIndex, { ctm: formCtm, box });
         }
         break;
       }

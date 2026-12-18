@@ -83,16 +83,67 @@ export function findPlaceholders(glyphs: PlacedGlyph[], delimiters: Delimiters =
   return matches;
 }
 
-function project(inverseFrame: Matrix, glyph: PlacedGlyph): { start: number; end: number; baseline: number } {
-  const device = deviceMatrix(glyph);
-  const [startX, startY] = applyToPoint(device, 0, 0);
-  const [endX, endY] = applyToPoint(device, glyph.advance, 0);
-  const [start, baseline] = applyToPoint(inverseFrame, startX, startY);
-  const [end] = applyToPoint(inverseFrame, endX, endY);
+interface PositionedGlyph {
+  glyph: PlacedGlyph;
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+}
+
+const AXIS_EPSILON = 1e-6;
+
+export class GlyphIndex {
+  private readonly byY: PositionedGlyph[];
+  private readonly ys: Float64Array;
+  private readonly positions = new Map<PlacedGlyph, PositionedGlyph>();
+
+  constructor(glyphs: PlacedGlyph[]) {
+    for (const glyph of glyphs) {
+      const device = deviceMatrix(glyph);
+      const [startX, startY] = applyToPoint(device, 0, 0);
+      const [endX, endY] = applyToPoint(device, glyph.advance, 0);
+      this.positions.set(glyph, { glyph, startX, startY, endX, endY });
+    }
+    this.byY = [...this.positions.values()].sort((first, second) => first.startY - second.startY);
+    this.ys = Float64Array.from(this.byY, (item) => item.startY);
+  }
+
+  positionOf(glyph: PlacedGlyph): PositionedGlyph {
+    const position = this.positions.get(glyph);
+    if (position) return position;
+    const device = deviceMatrix(glyph);
+    const [startX, startY] = applyToPoint(device, 0, 0);
+    const [endX, endY] = applyToPoint(device, glyph.advance, 0);
+    return { glyph, startX, startY, endX, endY };
+  }
+
+  near(frame: Matrix, tolerance: number): PositionedGlyph[] {
+    const axisAligned = Math.abs(frame[1]) < AXIS_EPSILON && Math.abs(frame[2]) < AXIS_EPSILON;
+    if (!axisAligned) return this.byY;
+    const margin = tolerance * Math.abs(frame[3]) + AXIS_EPSILON;
+    return this.byY.slice(this.lowerBound(frame[5] - margin), this.lowerBound(frame[5] + margin + AXIS_EPSILON));
+  }
+
+  private lowerBound(value: number): number {
+    let low = 0;
+    let high = this.ys.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.ys[middle] < value) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
+}
+
+function project(inverseFrame: Matrix, position: PositionedGlyph): { start: number; end: number; baseline: number } {
+  const [start, baseline] = applyToPoint(inverseFrame, position.startX, position.startY);
+  const [end] = applyToPoint(inverseFrame, position.endX, position.endY);
   return { start, end, baseline };
 }
 
-export function buildLine(match: PlaceholderMatch, pageGlyphs: PlacedGlyph[]): TextLine {
+export function buildLine(match: PlaceholderMatch, index: GlyphIndex): TextLine {
   const anchor = match.glyphs[0];
   const frame = deviceMatrix(anchor);
   const inverseFrame = invert(frame);
@@ -100,8 +151,8 @@ export function buildLine(match: PlaceholderMatch, pageGlyphs: PlacedGlyph[]): T
   const tolerance = fontSize * 0.35;
   const maxGap = fontSize * 1.5;
 
-  const sameBaseline = pageGlyphs
-    .map((glyph) => ({ glyph, ...project(inverseFrame, glyph) }))
+  const sameBaseline = index.near(frame, tolerance)
+    .map((position) => ({ glyph: position.glyph, ...project(inverseFrame, position) }))
     .filter((item) => Math.abs(item.baseline) <= tolerance && item.end >= item.start - 1e-6)
     .sort(byPosition);
 
@@ -119,32 +170,32 @@ function byPosition(first: LineGlyph, second: LineGlyph): number {
   return first.start - second.start || first.glyph.sequence - second.glyph.sequence;
 }
 
-function mergeLines(base: TextLine, extra: TextLine): TextLine {
+function mergeLines(base: TextLine, extra: TextLine, index: GlyphIndex): TextLine {
   const inverseFrame = invert(base.frame);
   const seen = new Set(base.glyphs.map((item) => item.glyph));
   const glyphs = [...base.glyphs];
   for (const { glyph } of extra.glyphs) {
     if (seen.has(glyph)) continue;
     seen.add(glyph);
-    const { start, end } = project(inverseFrame, glyph);
+    const { start, end } = project(inverseFrame, index.positionOf(glyph));
     glyphs.push({ glyph, start, end });
   }
   glyphs.sort(byPosition);
   return { ...base, glyphs, matches: [...base.matches, ...extra.matches] };
 }
 
-export function groupMatchesIntoLines(matches: PlaceholderMatch[], pageGlyphs: PlacedGlyph[]): TextLine[] {
+export function groupMatchesIntoLines(matches: PlaceholderMatch[], index: GlyphIndex): TextLine[] {
   const lines: TextLine[] = [];
   const lineOf = new Map<PlacedGlyph, TextLine>();
   for (const match of matches) {
-    let line = buildLine(match, pageGlyphs);
+    let line = buildLine(match, index);
     const overlapping = new Set<TextLine>();
     for (const item of line.glyphs) {
       const other = lineOf.get(item.glyph);
       if (other) overlapping.add(other);
     }
     for (const other of overlapping) {
-      line = mergeLines(other, line);
+      line = mergeLines(other, line, index);
       lines.splice(lines.indexOf(other), 1);
     }
     lines.push(line);

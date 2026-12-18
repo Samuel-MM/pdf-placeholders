@@ -70,17 +70,23 @@ template.placeholders();
 // [{ key: 'StudentName', label: '[Student Name]', page: 0, x: 255.9, y: 325.7, fontName: 'Montserrat-SemiBold', fontSize: 38 }, ...]
 
 template.warnings;
-// ['Page 1 has no selectable text. If the template was exported with text converted to outlines, its placeholders cannot be found.']
+// [{ code: 'NO_SELECTABLE_TEXT', page: 0, message: 'Page 1 has no selectable text. If the template was exported with text converted to outlines, its placeholders cannot be found.' }]
 ```
+
+| Warning code | Meaning |
+|---|---|
+| `NO_SELECTABLE_TEXT` | A page has no readable text, usually because text was converted to outlines. |
+| `UNSUPPORTED_FONT_ENCODING` | A template font uses an encoding that is not supported yet; its text is ignored. |
+| `REPEATED_TEXT_BLOCK` | A text block is drawn more than once, so every copy receives the same value. |
 
 ## Fonts
 
 A template PDF usually carries only the characters it uses. A template that says `[Student Name]` has no `M`, `q` or `ç` in its embedded font, so writing `Maria Conceição` may need more than the template offers. For every placeholder the library picks, in order:
 
 1. **The template font**, when it already has every character of the value.
-2. **A font you provide** under the template font name, given in `fonts`. Only the characters used are embedded.
-3. **`fallbackFont`**, if you provide one.
-4. **Helvetica**, as a last resort.
+2. **A font you provide** under the template font name, given in `fonts`, when it has every character. Only the characters used are embedded.
+3. **`fallbackFont`**, if you provide one and it has every character.
+4. **Helvetica**, as a last resort. If even Helvetica cannot write the value, `fill` throws `MISSING_GLYPHS` instead of printing blank boxes.
 
 The `report` tells which one was used for each placeholder (`original`, `custom` or `standard`). Font names come from `template.placeholders()`.
 
@@ -129,7 +135,7 @@ Most templates made in Canva or Google Docs use fonts from [Google Fonts](https:
     replaced: [{ key, page, font: 'original' | 'custom' | 'standard', alignment, scale }],
     missingValues: string[],
     unusedValues: string[],
-    warnings: string[],
+    warnings: [{ code, message, page? }],
   }
 }
 ```
@@ -142,6 +148,7 @@ Every error thrown by the library is a `PdfPlaceholdersError` with a `code` and 
 |---|---|
 | `INVALID_PDF` | The file is not a PDF or is damaged. |
 | `ENCRYPTED_PDF` | The PDF is password protected. |
+| `INVALID_FONT` | A font given in `fonts` or `fallbackFont` is not a readable TTF or OTF file. |
 | `MISSING_GLYPHS` | No available font can write a value (for example, Chinese text with only Helvetica available). |
 | `MISSING_VALUE` | `onMissing: 'throw'` and a placeholder has no value. |
 | `INVALID_OPTIONS` | An option has an invalid value. |
@@ -186,6 +193,8 @@ Median time per document and peak memory over 30 runs, compared with the overlay
 
 Most of the time goes into embedding fonts and saving the file. Parsed font files are cached, so the first document is slower than the next ones. Run `pnpm bench` to reproduce.
 
+For horizontal text, time grows linearly with the number of placeholders: a page with 4000 placeholders fills in about 0.5 s (`pnpm bench:many`). Rotated or skewed text is slower on pages with thousands of placeholders.
+
 ## Limitations
 
 - A placeholder must sit on a single line. Values are not wrapped onto new lines; they are scaled down to fit instead.
@@ -194,6 +203,14 @@ Most of the time goes into embedding fonts and saving the file. Parsed font file
 - Text converted to outlines (shapes) cannot be found. `template.warnings` reports pages without selectable text.
 - Password protected PDFs are rejected.
 - Node.js only for now.
+
+## Upgrading from 0.1
+
+`report.warnings` and `template.warnings` are now objects instead of strings. If you showed them to users, use `warning.message`; to branch on them, use `warning.code`. See the [changelog](CHANGELOG.md) for everything else.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development commands and how releases are published.
 
 ## License
 

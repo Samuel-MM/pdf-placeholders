@@ -9,6 +9,8 @@ export type {
   LoadOptions,
   MissingValueBehavior,
   PdfInput,
+  PdfWarning,
+  PdfWarningCode,
   PlaceholderInfo,
   PlaceholderValues,
   ReplacedPlaceholder,

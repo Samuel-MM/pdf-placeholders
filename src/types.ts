@@ -40,6 +40,27 @@ export type PdfInput = Uint8Array | ArrayBuffer;
  */
 export type PlaceholderValues = Record<string, string | number | null | undefined>;
 
+/**
+ * Why a {@link PdfWarning} was reported.
+ *
+ * - `NO_SELECTABLE_TEXT`: a page has no text the library can read, usually because the template was
+ *   exported with text converted to outlines. Placeholders on it cannot be found.
+ * - `UNSUPPORTED_FONT_ENCODING`: a font of the template uses an encoding that is not supported yet,
+ *   so text written with it is ignored.
+ * - `REPEATED_TEXT_BLOCK`: a text block is drawn more than once, so every copy receives the same value.
+ */
+export type PdfWarningCode = 'NO_SELECTABLE_TEXT' | 'UNSUPPORTED_FONT_ENCODING' | 'REPEATED_TEXT_BLOCK';
+
+/** A note about the template or the result that does not stop the work but may affect it. */
+export interface PdfWarning {
+  /** Machine readable reason for the warning. */
+  code: PdfWarningCode;
+  /** Description in plain language, safe to show to end users. */
+  message: string;
+  /** Zero-based index of the page concerned, when the warning is about a single page. */
+  page?: number;
+}
+
 /** Options for {@link PdfTemplate.load}. */
 export interface LoadOptions {
   /**
@@ -119,8 +140,8 @@ export interface FillReport {
   missingValues: string[];
   /** Keys given in the values that match no placeholder, often a typo. */
   unusedValues: string[];
-  /** Human readable notes about the template or the result, safe to show to end users. */
-  warnings: string[];
+  /** Notes about the template or the result. Each one has a `code` to branch on and a `message` for end users. */
+  warnings: PdfWarning[];
 }
 
 /** The result of {@link PdfTemplate.fill} and {@link fillPdf}. */

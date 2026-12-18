@@ -17,6 +17,16 @@ export function toBytes(input: Uint8Array | ArrayBuffer): Uint8Array {
   return view;
 }
 
+export function coversText(data: Uint8Array, text: string): boolean {
+  const font = cachedFontkit.create(data);
+  for (const char of text) {
+    const codePoint = char.codePointAt(0) ?? 0;
+    if (char === ' ') continue;
+    if (!font.hasGlyphForCodePoint(codePoint)) return false;
+  }
+  return true;
+}
+
 export const cachedFontkit: Fontkit = {
   create(data: Uint8Array, postscriptName?: string): FontkitFont {
     if (postscriptName) return fontkit.create(data, postscriptName);

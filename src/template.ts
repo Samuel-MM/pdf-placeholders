@@ -1,7 +1,15 @@
 import { TemplateDocument } from './document.js';
 import { PdfPlaceholdersError } from './errors.js';
 import { DEFAULT_DELIMITERS, type Delimiters, normalizeKey } from './search.js';
-import type { FillOptions, FillResult, LoadOptions, PdfInput, PlaceholderInfo, PlaceholderValues } from './types.js';
+import type {
+  FillOptions,
+  FillResult,
+  LoadOptions,
+  PdfInput,
+  PdfWarning,
+  PlaceholderInfo,
+  PlaceholderValues,
+} from './types.js';
 
 function copyInput(input: PdfInput): Uint8Array {
   if (input instanceof Uint8Array) return new Uint8Array(input);
@@ -92,9 +100,9 @@ export class PdfTemplate {
 
   /**
    * Notes about the template that may affect the result, such as pages without selectable text.
-   * Messages are written in plain language and can be shown to end users.
+   * Each warning has a `code` to branch on and a `message` in plain language that can be shown to end users.
    */
-  get warnings(): string[] {
+  get warnings(): PdfWarning[] {
     return this.inspection.warnings();
   }
 

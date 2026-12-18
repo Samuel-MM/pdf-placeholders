@@ -8,12 +8,13 @@ import {
   operation,
 } from './contentStream.js';
 import type { ContentScope, GraphicsState, PlacedGlyph } from './interpreter.js';
-import { type Matrix, applyToPoint, invert, multiply } from './matrix.js';
+import { type Matrix, applyToPoint, invert, isIdentity, multiply } from './matrix.js';
 import { deviceMatrix } from './search.js';
 
 export interface TextRun {
   scope: ContentScope;
   fontScope: ContentScope;
+  invocationCtm: Matrix;
   insertAfter: number;
   state: GraphicsState;
   fontResource: string;
@@ -130,6 +131,7 @@ export function runFromGlyphs(glyphs: PlacedGlyph[], frame: Matrix, shift: numbe
   return {
     scope: first.scope,
     fontScope: first.scope,
+    invocationCtm: first.invocation.ctm,
     insertAfter: Math.max(...glyphs.map((glyph) => glyph.rootOp)),
     state,
     fontResource: state.fontName ?? '',
@@ -181,13 +183,16 @@ function renameStateOperation(op: Operation, rename: ResourceRenamer): Operation
 
 export function emitRun(run: TextRun, insertionCtm: Matrix, rename: ResourceRenamer): Operation[] {
   const { state } = run;
-  const textMatrix = multiply(run.deviceMatrix, invert(insertionCtm));
+  const placement = multiply(state.ctm, invert(insertionCtm));
+  const textMatrix = multiply(run.deviceMatrix, invert(state.ctm));
   const ops: Operation[] = [operation('q')];
+  if (!isIdentity(placement)) ops.push(operation('cm', placement.map(numberToken)));
+  const stateStart = ops.length;
   ops.push(...state.extGState);
   if (state.lineWidth) ops.push(state.lineWidth);
   ops.push(...(state.fillColor.length > 0 ? state.fillColor : [operation('g', [numberToken(0)])]));
   ops.push(...(state.strokeColor.length > 0 ? state.strokeColor : [operation('G', [numberToken(0)])]));
-  for (let index = 1; index < ops.length; index += 1) ops[index] = renameStateOperation(ops[index], rename);
+  for (let index = stateStart; index < ops.length; index += 1) ops[index] = renameStateOperation(ops[index], rename);
   ops.push(
     operation('BT'),
     operation('Tf', [nameToken(rename('Font', run.fontResource)), numberToken(run.fontSize)]),
