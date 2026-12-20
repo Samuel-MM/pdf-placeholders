@@ -38,7 +38,8 @@ export function elementBytes(op: Operation, elementIndex: number): Uint8Array {
   return operand?.type === 'string' ? operand.bytes : new Uint8Array();
 }
 
-function kernFor(advance: number, state: GraphicsState): number {
+/** The `TJ` adjustment that moves the text position by an advance, in thousandths of the font size. */
+export function kernFor(advance: number, state: GraphicsState): number {
   const scale = state.fontSize * state.horizontalScale;
   return scale === 0 ? 0 : (-advance * 1000) / scale;
 }
@@ -66,7 +67,6 @@ class ItemBuilder {
 }
 
 export function rebuildShowOperation(op: Operation, removals: PlacedGlyph[]): Operation[] {
-  const state = removals[0].state;
   const operand = showOperand(op);
   const elements: Token[] = operand?.type === 'array' ? operand.items : operand ? [operand] : [];
   const byElement = new Map<number, PlacedGlyph[]>();
@@ -94,7 +94,9 @@ export function rebuildShowOperation(op: Operation, removals: PlacedGlyph[]): Op
     let cursor = 0;
     for (const glyph of removed) {
       builder.bytes(element.bytes.slice(cursor, glyph.byteStart));
-      builder.number(kernFor(glyph.advance, state));
+      // Its own state: in a text box drawn more than once, the removed glyphs of one operation can
+      // come from different copies, and each copy has its own advance and scaling.
+      builder.number(kernFor(glyph.advance, glyph.state));
       cursor = glyph.byteEnd;
     }
     builder.bytes(element.bytes.slice(cursor));

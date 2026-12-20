@@ -14,7 +14,8 @@ import { describe, expect, it } from 'vitest';
 
 import { decodeStream } from '../src/fonts.js';
 import { PdfTemplate, fillPdf } from '../src/index.js';
-import { compact } from './helpers.js';
+import { compact, locate, rawPdf, widthOf } from './helpers.js';
+import { inkIn, pixelsIn, renderPage } from './render.js';
 
 interface FormOptions {
   content: string;
@@ -171,6 +172,190 @@ describe('text inside form XObjects', () => {
     const output = await PDFDocument.load(pdf);
     const [name] = patternNamesUsed(output.getPage(0));
     expect(patternMatrix(output, output.getPage(0), name)).toEqual([2, 0, 0, 2, 100, 200]);
+  });
+});
+
+describe('a text box that is drawn more than once', () => {
+  // The text is neither at an edge of its box nor centred in it, so each copy is aligned by where
+  // it sits on the page: the first is centred on the page, the second is not.
+  const box = { content: 'BT /F1 20 Tf 37 20 Td (Hi [name] end) Tj ET', bbox: [0, 0, 300, 60] as [number, number, number, number] };
+  const twice = 'q 1 0 0 1 208 200 cm /X Do Q q 1 0 0 1 20 100 cm /X Do Q';
+
+  it.each([
+    ['directly', () => rawPdf(twice, { forms: { X: box } })],
+    ['nested in another box', () => rawPdf(twice.replaceAll('/X', '/Outer'), {
+      forms: { X: box, Outer: { content: '/X Do', bbox: [0, 0, 300, 60], uses: ['X'] } },
+    })],
+  ])('keeps the text of a copy that is laid out differently, %s', async (_, build) => {
+    const template = await build();
+    const { pdf, report } = await fillPdf(template, { name: 'Bruno Carvalho' });
+
+    expect(report.replaced.map((item) => item.alignment)).toEqual(['center', 'start']);
+    expect((await PdfTemplate.load(pdf)).pageTexts()).toEqual(['Hi Bruno Carvalho end\nHi Bruno Carvalho end']);
+    // The centred copy moves "Hi " out of the shared stream. The other copy did not ask for that.
+    const [, before] = await locate(template, 'Hi', 2);
+    const [, after] = await locate(pdf, 'Hi', 2);
+    expect(after.x).toBeCloseTo(before.x, 6);
+    expect(after.y).toBeCloseTo(before.y, 6);
+
+    // Text extraction cannot see whether the text is drawn the same way, so compare the pixels.
+    const region = [before.x - 3, before.y - 6, before.x + await widthOf('Hi', 20) + 2, before.y + 18] as const;
+    const original = pixelsIn(await renderPage(template), ...region);
+    expect(inkIn(original)).toBeGreaterThan(50);
+    expect(pixelsIn(await renderPage(pdf), ...region)).toEqual(original);
+  });
+
+  it('reports that each copy is filled on its own', async () => {
+    const { report } = await fillPdf(await rawPdf(twice, { forms: { X: box } }), { name: 'Ana' });
+    const warnings = report.warnings.filter((warning) => warning.code === 'REPEATED_TEXT_BLOCK');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].message).toMatch(/Each copy was filled on its own/);
+  });
+
+  describe('as a footer on every page', () => {
+    const footer = { content: 'BT /F1 12 Tf 0 0 Td (Page XX - Confidential) Tj ET', bbox: [0, -4, 300, 14] as [number, number, number, number] };
+    const page = 'q 1 0 0 1 200 40 cm /F Do Q';
+    const build = () => rawPdf([page, page, page, page], { forms: { F: footer } });
+
+    it('gives each page its own value, and leaves kept and untouched copies as they were', async () => {
+      const bytes = await build();
+      const template = await PdfTemplate.load(bytes, { patterns: { n: /XX/ } });
+      const { pdf, report } = await template.fill({
+        // Narrower, missing, untouched, and exactly as wide as "XX" in Helvetica.
+        n: ({ page: index, text }) => [1, null, text, 'YY'][index],
+      });
+
+      expect((await PdfTemplate.load(pdf)).pageTexts()).toEqual([
+        'Page 1 - Confidential',
+        'Page XX - Confidential',
+        'Page XX - Confidential',
+        'Page YY - Confidential',
+      ]);
+      expect(report.replaced.map((item) => [item.page, item.index])).toEqual([[0, 0], [3, 3]]);
+      expect(report.missingValues).toEqual(['n']);
+      expect(report.warnings.map((warning) => warning.code)).toEqual(['REPEATED_TEXT_BLOCK']);
+
+      // Pages 2 and 3 changed nothing, but their text was taken out of the shared stream for the
+      // other pages and written back. A reader must see no difference.
+      for (const index of [1, 2]) {
+        const original = await renderPage(bytes, index);
+        expect(inkIn(pixelsIn(original, 195, 30, 340, 56))).toBeGreaterThan(200);
+        expect((await renderPage(pdf, index)).data).toEqual(original.data);
+      }
+      // A value as wide as its placeholder moves nothing, so the rest of that copy is not asked for either.
+      const rest = await locate(bytes, '- Confidential', 4);
+      const filled = await locate(pdf, '- Confidential', 4);
+      expect(filled[3].x).toBeCloseTo(rest[3].x, 6);
+      expect(filled[0].x - rest[0].x).toBeCloseTo(await widthOf('1', 12) - await widthOf('XX', 12), 2);
+    });
+  });
+
+  it('fills a box on the page where the text around it matches, and keeps it on the other', async () => {
+    const amount = { content: 'BT /F1 12 Tf 0 0 Td (100) Tj ET', bbox: [0, -4, 100, 14] as [number, number, number, number] };
+    const pageWith = async (label: string) => `BT /F1 12 Tf 40 300 Td (${label}) Tj ET q 1 0 0 1 ${40 + await widthOf(label, 12)} 300 cm /B Do Q`;
+    const bytes = await rawPdf([await pageWith('Total: '), await pageWith('Item: ')], { forms: { B: amount } });
+    const template = await PdfTemplate.load(bytes, { patterns: { total: /(?<=Total: )\d+/ } });
+    expect(template.searchText()).toEqual(['Total: 100', 'Item: 100']);
+
+    const { pdf, report } = await template.fill({ total: '250' });
+    expect(report.replaced.map((item) => item.page)).toEqual([0]);
+    expect((await PdfTemplate.load(pdf)).pageTexts()).toEqual(['Total: 250', 'Item: 100']);
+    const [before] = await locate(bytes, '100', 2).then((found) => found.filter((item) => item.page === 1));
+    const [after] = await locate(pdf, '100');
+    expect(after).toMatchObject({ page: 1, y: before.y });
+    expect(after.x).toBeCloseTo(before.x, 6);
+  });
+});
+
+describe('copies of a text box that inherit different spacing', () => {
+  const first = 'q 1 0 0 1 50 100 cm /X Do Q';
+  const boxOf = (content: string) => ({ content: `BT /F1 20 Tf 10 20 Td ${content} ET`, bbox: [0, 0, 400, 60] as [number, number, number, number] });
+
+  describe.each([
+    ['2 Tc', 2, 0],
+    ['3 Tw', 0, 3],
+  ])('with %s on the second page', (spacing, charSpacing, wordSpacing) => {
+    const second = `${spacing} ${first}`;
+
+    it.each([
+      ['([n] end) Tj', { n: 'Ana' }],
+      ['([n]) Tj ( end) Tj', { n: 'Ana' }],
+      ['([a b] end) Tj', { ab: 'Ana' }],
+    ])('puts the text after the value where each page spaces it, for %s', async (content, values) => {
+      const { pdf } = await fillPdf(await rawPdf([first, second], { forms: { X: boxOf(content) } }), values);
+      const ends = await locate(pdf, 'end', 2);
+      const natural = 60 + await widthOf('Ana ', 20);
+      expect(ends[0].x).toBeCloseTo(natural, 2);
+      // Four glyphs come before "end", and one of them is a space.
+      expect(ends[1].x).toBeCloseTo(natural + 4 * charSpacing + wordSpacing, 2);
+    });
+
+    it('leaves text in a far column of the same show operation where it was', async () => {
+      const template = await rawPdf([first, second], { forms: { X: boxOf('[(Name: [n]) -6000 (Date)] TJ') } });
+      const before = await locate(template, 'Date', 2);
+      const { pdf } = await fillPdf(template, { n: 'Ana' });
+      const after = await locate(pdf, 'Date', 2);
+      expect(after.map((item) => item.x)).toEqual(before.map((item) => expect.closeTo(item.x, 6)));
+    });
+  });
+
+  it('compares the copies by the adjustment to write, not by the advance', async () => {
+    // In 20 pt Courier every glyph advances 12 pt. With 3 Tc and 80 Tz it still does: (12 + 3) x 0.8.
+    // The adjustment that makes up for a removed glyph is -600 on one page and -750 on the other.
+    const template = await rawPdf([first, `3 Tc 80 Tz ${first}`], { fonts: { F1: StandardFonts.Courier }, forms: { X: boxOf('([n] end) Tj') } });
+    const before = await locate(template, 'end', 2);
+    expect(before[1].x).toBeCloseTo(before[0].x, 6);
+    const { pdf } = await fillPdf(template, { n: 'Ana' });
+    const after = await locate(pdf, 'end', 2);
+    expect(after.map((item) => item.x)).toEqual(before.map((item) => expect.closeTo(item.x, 6)));
+  });
+
+  it('makes up for each removed glyph with the state of its own copy', async () => {
+    // The copies resolve to start and center, so "Hi " is taken out by one of them only, and the
+    // removed glyphs of the one show operation come from two copies with different scaling.
+    const content = 'BT /F1 20 Tf 37 20 Td [(Hi [name] end) -6000 (Date)] TJ ET';
+    const template = await rawPdf(['q 1 0 0 1 20 100 cm /X Do Q', '80 Tz q 1 0 0 1 200.6 100 cm /X Do Q'], {
+      fonts: { F1: StandardFonts.Courier },
+      forms: { X: { content, bbox: [0, 0, 500, 60] } },
+    });
+    const before = await locate(template, 'Date', 2);
+    const { pdf, report } = await fillPdf(template, { name: 'Bruno Carvalho' });
+    expect(report.replaced.map((item) => item.alignment)).toEqual(['start', 'center']);
+    const after = await locate(pdf, 'Date', 2);
+    expect(after.map((item) => item.x)).toEqual(before.map((item) => expect.closeTo(item.x, 6)));
+  });
+
+  it('leaves every glyph of a kept copy in place when another copy takes a value of the same width', async () => {
+    const bytes = await rawPdf([first, `2 Tc ${first}`], { forms: { X: boxOf('([n] end) Tj') } });
+    const template = await PdfTemplate.load(bytes);
+    // "[u]" is exactly as wide as "[n]" in Helvetica, so nothing on the first page moves.
+    const { pdf, report } = await template.fill({ n: ({ page }) => (page === 0 ? '[u]' : null) });
+    expect(report.replaced.map((item) => item.page)).toEqual([0]);
+    for (const text of ['[n]', 'end']) {
+      const [, before] = await locate(bytes, text, 2);
+      const kept = (await locate(pdf, text, text === 'end' ? 2 : 1)).filter((item) => item.page === 1);
+      expect(kept).toHaveLength(1);
+      expect(kept[0].x).toBeCloseTo(before.x, 6);
+      expect(kept[0].y).toBeCloseTo(before.y, 6);
+    }
+    const original = await renderPage(bytes, 1);
+    expect((await renderPage(pdf, 1)).data).toEqual(original.data);
+  });
+
+  it.each([0, 1])('keeps the text after two placeholders that different copies fill, with 80 Tz on page %i', async (scaled) => {
+    const pages = [first, first];
+    pages[scaled] = `80 Tz ${first}`;
+    const bytes = await rawPdf(pages, { fonts: { F1: StandardFonts.Courier }, forms: { X: boxOf('([a] [b] tail) Tj') } });
+    const before = await locate(bytes, 'tail', 2);
+    const template = await PdfTemplate.load(bytes);
+    // Each value is as wide as its placeholder in Courier, so "tail" has no reason to move.
+    const { pdf } = await template.fill({
+      a: ({ page, text }) => (page === 0 ? 'ONE' : text),
+      b: ({ page, text }) => (page === 1 ? 'TWO' : text),
+    });
+    expect((await PdfTemplate.load(pdf)).pageTexts()).toEqual(['ONE [b] tail', '[a] TWO tail']);
+    const after = await locate(pdf, 'tail', 2);
+    expect(after.map((item) => item.x)).toEqual(before.map((item) => expect.closeTo(item.x, 6)));
   });
 });
 

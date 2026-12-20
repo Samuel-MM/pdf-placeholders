@@ -29,6 +29,7 @@ import {
   type ResourceCategory,
   type TextRun,
   emitRun,
+  kernFor,
   rebuildShowOperation,
   runFromGlyphs,
   shiftedDeviceMatrix,
@@ -36,11 +37,19 @@ import {
 import {
   type Delimiters,
   GlyphIndex,
-  type PlaceholderMatch,
+  type Occurrence,
+  type SearchPattern,
+  SearchText,
   type TextLine,
+  type TextMatch,
+  delimitedOccurrences,
   deviceMatrix,
-  findPlaceholders,
+  fitsOneLine,
   groupMatchesIntoLines,
+  isWidenedDuplicate,
+  patternOccurrences,
+  resolveOverlaps,
+  splitMatchByLine,
 } from './search.js';
 import type {
   Alignment,
@@ -48,23 +57,76 @@ import type {
   FillReport,
   FillResult,
   FontSource,
+  FoundText,
   PdfWarning,
   PlaceholderInfo,
+  PlaceholderMatch,
+  ReplacedPlaceholder,
   ResolvedAlignment,
 } from './types.js';
+
+/** What to look for in a template: the delimiters, unless they are turned off, and the patterns. */
+export interface SearchConfig {
+  delimiters: Delimiters | null;
+  patterns: SearchPattern[];
+}
+
+/** An occurrence that got no value. `onMissing` decides what happens to it. */
+export const MISSING = Symbol('missing');
+/** An occurrence whose function returned its own text. It is left exactly as it is. */
+export const UNTOUCHED = Symbol('untouched');
+/** What a fill does with one occurrence: the text to write, or one of the two marks. */
+export type Resolution = string | typeof MISSING | typeof UNTOUCHED;
+
+/** An occurrence as the load found it. A later fill reads the PDF again and finds it by `id`. */
+export interface OccurrenceInfo {
+  /** Its place in load order: page by page, in the order the PDF draws the text. */
+  id: number;
+  /** Its place in reading order across the document. */
+  rank: number;
+  label: string;
+  match: PlaceholderMatch;
+}
+
+export interface FillPlan {
+  /** By occurrence id. */
+  resolutions: Resolution[];
+  /** By occurrence id. */
+  occurrences: OccurrenceInfo[];
+  /** The normalised keys that were given a value or a function. */
+  givenKeys: string[];
+}
 
 type ScopeOwner =
   | { kind: 'page'; page: PDFPage; resources: PDFDict }
   | { kind: 'form'; ref: PDFRef; stream: PDFStream; resources: PDFDict };
 
+interface LocatedOccurrence extends Occurrence {
+  id: number;
+}
+
 interface PageModel {
   page: PDFPage;
   text: PageText;
-  matches: PlaceholderMatch[];
+  /** In the order the PDF draws them, which is the order layout works through them. */
+  matches: LocatedOccurrence[];
+  /** Built at load for every template, and on a later fill only when there are patterns to run. */
+  search: SearchText | null;
+  index: GlyphIndex | null;
+  reading: ReadingLayout | null;
+  warnings: PdfWarning[];
+}
+
+/** What layout fills: a match, or one line of a match that spans several. */
+interface Piece extends TextMatch {
+  id: number;
+  value: string;
+  /** False for the later lines of a match. They are emptied, and only the first line is reported. */
+  first: boolean;
 }
 
 interface Replacement {
-  match: PlaceholderMatch;
+  match: Piece;
   value: string;
   fontResource: string;
   bytes: Uint8Array;
@@ -135,7 +197,7 @@ function alignmentWithin(startX: number, endX: number, left: number, right: numb
   return null;
 }
 
-function requestedAlignment(line: TextLine, option: FillOptions['align']): Alignment {
+function requestedAlignment(line: TextLine<Piece>, option: FillOptions['align']): Alignment {
   if (option === undefined) return 'auto';
   if (typeof option === 'string') return option;
   for (const match of line.matches) {
@@ -145,7 +207,7 @@ function requestedAlignment(line: TextLine, option: FillOptions['align']): Align
   return 'auto';
 }
 
-function lineAlignment(line: TextLine, page: PDFPage, requested: Alignment): ResolvedAlignment {
+function lineAlignment(line: TextLine<Piece>, page: PDFPage, requested: Alignment): ResolvedAlignment {
   if (requested !== 'auto') return requested;
   const axisAligned = Math.abs(line.frame[1]) < 1e-6 && Math.abs(line.frame[2]) < 1e-6;
   if (!axisAligned) return 'start';
@@ -165,6 +227,101 @@ function lineAlignment(line: TextLine, page: PDFPage, requested: Alignment): Res
   const inPage = alignmentWithin(startX, endX, box.x, box.x + box.width, box.width * 0.03);
   return inPage === 'center' ? 'center' : 'start';
 }
+
+/** Where a glyph sits in the content stream of its scope, within its show operation. */
+function streamPosition(glyph: PlacedGlyph): number {
+  return glyph.elementIndex * 0x4000000 + glyph.byteStart;
+}
+
+/** How far the adjustments of two copies may differ, in thousandths of the font size, before they disagree. */
+const KERN_TOLERANCE = 1e-3;
+
+/** Operators after which the position of text no longer depends on the text shown before. */
+const SETS_TEXT_POSITION = new Set(['Td', 'TD', 'Tm', 'T*', "'", '"', 'BT', 'ET']);
+
+/** Where each glyph of a page falls in reading order. The arrays are indexed by glyph sequence. */
+interface ReadingLayout {
+  /** The glyphs from top to bottom; glyphs at the same height keep the order they are drawn in. */
+  order: Int32Array;
+  /** The line of each glyph, counted from the top of the page. */
+  line: Int32Array;
+  /** The place of each glyph in `order`. */
+  place: Int32Array;
+  x: Float64Array;
+}
+
+/**
+ * Groups the glyphs of a page into lines from top to bottom. A glyph joins the line above it when its
+ * baseline is within 0.4 of the smaller of the two glyph heights from the first glyph of that line.
+ */
+function readingLayout(glyphs: PlacedGlyph[]): ReadingLayout {
+  const count = glyphs.length;
+  const x = new Float64Array(count);
+  const heights = new Float64Array(count);
+  // Pages have far fewer baselines than glyphs, so the glyphs are bucketed by height and only the
+  // heights are sorted.
+  const byHeight = new Map<number, number[]>();
+  for (let index = 0; index < count; index += 1) {
+    const glyph = glyphs[index];
+    const device = deviceMatrix(glyph);
+    x[index] = device[4];
+    heights[index] = Math.abs(glyph.state.fontSize * Math.hypot(device[2], device[3])) || 1;
+    const bucket = byHeight.get(device[5]);
+    if (bucket) bucket.push(index);
+    else byHeight.set(device[5], [index]);
+  }
+  const order = new Int32Array(count);
+  const line = new Int32Array(count);
+  const place = new Int32Array(count);
+  let position = 0;
+  let current = -1;
+  let lineY = 0;
+  let lineHeight = 0;
+  for (const y of [...byHeight.keys()].sort((first, second) => second - first)) {
+    for (const index of byHeight.get(y) ?? []) {
+      if (current < 0 || !(Math.abs(lineY - y) <= Math.min(lineHeight, heights[index]) * 0.4)) {
+        current += 1;
+        lineY = y;
+        lineHeight = heights[index];
+      }
+      line[index] = current;
+      place[index] = position;
+      order[position] = index;
+      position += 1;
+    }
+  }
+  return { order, line, place, x };
+}
+
+/** The glyphs of a page as lines from top to bottom, each from left to right. */
+function readingLines(glyphs: PlacedGlyph[]): PlacedGlyph[][] {
+  const { order, line, x } = readingLayout(glyphs);
+  const lines: number[][] = [];
+  for (const index of order) {
+    if (line[index] === lines.length) lines.push([index]);
+    else lines[line[index]].push(index);
+  }
+  return lines.map((members) => members.sort((first, second) => x[first] - x[second]).map((index) => glyphs[index]));
+}
+
+/** Where a piece of text starts and how it is set, from its first glyph. */
+function locate(first: PlacedGlyph): Pick<FoundText, 'x' | 'y' | 'fontName' | 'fontSize'> {
+  const device = deviceMatrix(first);
+  const [x, y] = applyToPoint(device, 0, 0);
+  return {
+    x,
+    y,
+    fontName: first.state.font?.baseName ?? '',
+    fontSize: Math.abs(first.state.fontSize * Math.hypot(device[2], device[3])),
+  };
+}
+
+function countOf(count: number, one: string, many: string): string {
+  return count === 1 ? `1 ${one}` : `${count} ${many}`;
+}
+
+/** At most this many occurrences are named in the message of a `MISSING_VALUE` error. */
+const MAX_NAMED_MISSING = 20;
 
 function frameLength(frame: Matrix, glyph: PlacedGlyph, length: number): number {
   const inverse = invert(frame);
@@ -188,13 +345,32 @@ export class TemplateDocument {
   private readonly formScopes = new Map<PDFRef, ContentScope>();
   private readonly patternCopies = new Map<PDFDict | PDFStream, Map<string, PDFRef>>();
   private readonly pages: PageModel[];
+  /** The occurrences in reading order. Only the document that was read at load has them. */
+  private readonly described: OccurrenceInfo[];
   private consumed = false;
 
-  private constructor(private readonly document: PDFDocument, private readonly delimiters: Delimiters) {
-    this.pages = document.getPages().map((page) => this.modelPage(page));
+  private constructor(
+    private readonly document: PDFDocument,
+    private readonly config: SearchConfig,
+    private readonly inspecting: boolean,
+  ) {
+    this.pages = document.getPages().map((page, index) => this.modelPage(page, index));
+    let id = 0;
+    for (const model of this.pages) {
+      for (const match of model.matches) {
+        match.id = id;
+        id += 1;
+      }
+    }
+    this.described = inspecting ? this.describe() : [];
   }
 
-  static async open(bytes: Uint8Array, delimiters: Delimiters): Promise<TemplateDocument> {
+  /**
+   * Reads a PDF and finds its occurrences. `inspecting` is true for the read at load, which also
+   * builds what `placeholders()`, `searchText()`, `find()` and the functions of a fill need. A later
+   * fill reads the PDF again only to write into it.
+   */
+  static async open(bytes: Uint8Array, config: SearchConfig, inspecting = true): Promise<TemplateDocument> {
     let document: PDFDocument;
     try {
       document = await PDFDocument.load(bytes, { updateMetadata: false });
@@ -206,7 +382,7 @@ export class TemplateDocument {
       throw new PdfPlaceholdersError('INVALID_PDF', 'This file could not be read as a PDF.', { cause: error });
     }
     document.registerFontkit(cachedFontkit);
-    return new TemplateDocument(document, delimiters);
+    return new TemplateDocument(document, config, inspecting);
   }
 
   claim(): boolean {
@@ -225,6 +401,7 @@ export class TemplateDocument {
           page,
         });
       }
+      warnings.push(...model.warnings);
     });
     for (const font of this.fontCache.values()) {
       if (!font.supported) {
@@ -281,52 +458,153 @@ export class TemplateDocument {
     return { scope, matrix: formMatrix(stream), bbox: formBBox(stream) };
   }
 
-  private modelPage(page: PDFPage): PageModel {
+  private modelPage(page: PDFPage, pageIndex: number): PageModel {
     const resources = page.node.normalizedEntries().Resources;
     const root = this.createScope(readPageContent(page), resources, null, { kind: 'page', page, resources });
     const text = interpretPage(root);
-    return { page, text, matches: findPlaceholders(text.glyphs, this.delimiters) };
+    const { delimiters, patterns } = this.config;
+    const search = this.inspecting || patterns.length > 0 ? SearchText.of(text.glyphs) : null;
+    const model: PageModel = { page, text, matches: [], search, index: null, reading: null, warnings: [] };
+
+    const delimited = delimiters ? delimitedOccurrences(text.glyphs, search, delimiters) : [];
+    const candidates = [...delimited];
+    if (search) {
+      patterns.forEach((pattern, position) => {
+        const found = patternOccurrences(text.glyphs, search, pattern, position + 1);
+        if (found.length === 0) return;
+        const index = this.indexOf(model);
+        const fitting = found.filter((occurrence) => fitsOneLine(occurrence, index));
+        const spanning = found.length - fitting.length;
+        if (spanning > 0) {
+          model.warnings.push({
+            code: 'MATCH_SPANS_LINES',
+            message: `${countOf(spanning, 'match', 'matches')} of "${pattern.key}" on page ${pageIndex + 1} ${spanning === 1 ? 'spans more than one line and was' : 'span more than one line and were'} left out. A match must sit on a single line.`,
+            page: pageIndex,
+            key: pattern.key,
+          });
+        }
+        candidates.push(...fitting);
+      });
+    }
+
+    // Delimited placeholders never overlap each other and are already in drawing order.
+    let kept: Occurrence[] = delimited;
+    if (candidates.length > delimited.length) {
+      const resolved = resolveOverlaps(candidates);
+      kept = resolved.kept;
+      const counts = new Map<string, { key: string; winner: string; count: number }>();
+      for (const dropped of resolved.dropped) {
+        if (isWidenedDuplicate(dropped)) continue;
+        const pair = `${dropped.occurrence.matcher}:${dropped.winner.matcher}`;
+        const entry = counts.get(pair) ?? { key: dropped.occurrence.key, winner: dropped.winner.key, count: 0 };
+        entry.count += 1;
+        counts.set(pair, entry);
+      }
+      for (const { key, winner, count } of counts.values()) {
+        const other = winner === key ? `another match of "${key}"` : `a match of "${winner}"`;
+        model.warnings.push({
+          code: 'OVERLAPPING_MATCH',
+          message: `${countOf(count, 'match', 'matches')} of "${key}" on page ${pageIndex + 1} ${count === 1 ? 'shares' : 'share'} text with ${other}, which comes first, and ${count === 1 ? 'was' : 'were'} left out.`,
+          page: pageIndex,
+          key,
+        });
+      }
+    }
+    model.matches = kept.map((occurrence) => ({ ...occurrence, id: -1 }));
+    return model;
+  }
+
+  private indexOf(model: PageModel): GlyphIndex {
+    model.index ??= new GlyphIndex(model.text.glyphs);
+    return model.index;
+  }
+
+  /** Sorts items of one page into reading order by the glyph each one starts at. */
+  private inReadingOrder<T>(model: PageModel, items: T[], firstGlyph: (item: T) => PlacedGlyph): T[] {
+    if (items.length < 2) return items;
+    model.reading ??= readingLayout(model.text.glyphs);
+    const { line, place, x } = model.reading;
+    return [...items].sort((first, second) => {
+      const one = firstGlyph(first).sequence;
+      const other = firstGlyph(second).sequence;
+      return line[one] - line[other] || x[one] - x[other] || place[one] - place[other];
+    });
+  }
+
+  /** Gives every occurrence its place in reading order, and its `index` and `count` among those of its key. */
+  private describe(): OccurrenceInfo[] {
+    const ordered: { match: LocatedOccurrence; page: number }[] = [];
+    this.pages.forEach((model, page) => {
+      for (const match of this.inReadingOrder(model, model.matches, (item) => item.glyphs[0])) ordered.push({ match, page });
+    });
+    const counts = new Map<string, number>();
+    for (const { match } of ordered) counts.set(match.key, (counts.get(match.key) ?? 0) + 1);
+    const seen = new Map<string, number>();
+    return ordered.map(({ match, page }, rank) => {
+      const index = seen.get(match.key) ?? 0;
+      seen.set(match.key, index + 1);
+      return {
+        id: match.id,
+        rank,
+        label: match.label,
+        match: {
+          key: match.key,
+          index,
+          count: counts.get(match.key) ?? 1,
+          text: match.text,
+          captures: match.captures,
+          groups: match.groups,
+          page,
+          ...locate(match.glyphs[0]),
+        },
+      };
+    });
+  }
+
+  /** The occurrences found at load, in reading order. */
+  occurrences(): OccurrenceInfo[] {
+    return this.described;
   }
 
   placeholders(): PlaceholderInfo[] {
-    return this.pages.flatMap((model, page) => model.matches.map((match) => {
-      const first = match.glyphs[0];
-      const device = deviceMatrix(first);
-      const [x, y] = applyToPoint(device, 0, 0);
-      return {
-        key: match.key,
-        label: match.label,
-        page,
-        x,
-        y,
-        fontName: first.state.font?.baseName ?? '',
-        fontSize: Math.abs(first.state.fontSize * Math.hypot(device[2], device[3])),
-      };
+    return this.described.map(({ label, match }) => ({
+      key: match.key,
+      label,
+      page: match.page,
+      x: match.x,
+      y: match.y,
+      fontName: match.fontName,
+      fontSize: match.fontSize,
     }));
   }
 
   pageTexts(): string[] {
-    return this.pages.map((model) => {
-      const positioned = model.text.glyphs.map((glyph) => {
-        const device = deviceMatrix(glyph);
-        const [x, y] = applyToPoint(device, 0, 0);
-        const height = Math.abs(glyph.state.fontSize * Math.hypot(device[2], device[3])) || 1;
-        return { glyph, x, y, height };
-      });
-      positioned.sort((first, second) => second.y - first.y);
-      const lines: (typeof positioned)[] = [];
-      for (const item of positioned) {
-        const line = lines[lines.length - 1];
-        if (line && Math.abs(line[0].y - item.y) <= Math.min(line[0].height, item.height) * 0.4) {
-          line.push(item);
-        } else {
-          lines.push([item]);
-        }
+    return this.pages.map((model) => readingLines(model.text.glyphs)
+      .map((line) => line.map((glyph) => glyph.unicode).join(''))
+      .join('\n'));
+  }
+
+  searchText(): string[] {
+    return this.pages.map((model) => model.search?.text ?? '');
+  }
+
+  /**
+   * What a pattern would match if it were the only matcher: the same trimming, line checks and
+   * overlap rule, applied to its own matches. Nothing is recorded.
+   */
+  find(regex: RegExp): FoundText[] {
+    const found: FoundText[] = [];
+    this.pages.forEach((model, page) => {
+      if (!model.search) return;
+      const matches = patternOccurrences(model.text.glyphs, model.search, { key: '', regex }, 1);
+      if (matches.length === 0) return;
+      const index = this.indexOf(model);
+      const { kept } = resolveOverlaps(matches.filter((occurrence) => fitsOneLine(occurrence, index)));
+      for (const match of this.inReadingOrder(model, kept, (item) => item.glyphs[0])) {
+        found.push({ text: match.text, captures: [...match.captures], groups: { ...match.groups }, page, ...locate(match.glyphs[0]) });
       }
-      return lines
-        .map((line) => line.sort((first, second) => first.x - second.x).map((item) => item.glyph.unicode).join(''))
-        .join('\n');
     });
+    return found;
   }
 
   private async embedFont(key: string, bytes: Uint8Array | StandardFonts): Promise<PDFFont> {
@@ -430,7 +708,8 @@ export class TemplateDocument {
     return candidate;
   }
 
-  private async prepareReplacement(match: PlaceholderMatch, value: string, options: FillOptions, root: ContentScope): Promise<Replacement> {
+  private async prepareReplacement(match: Piece, options: FillOptions, root: ContentScope): Promise<Replacement> {
+    const { value } = match;
     const anchor = match.glyphs[0];
     const state = anchor.state;
     const original = state.font;
@@ -519,24 +798,31 @@ export class TemplateDocument {
     };
   }
 
-  async fill(normalizedValues: Map<string, string>, options: FillOptions = {}): Promise<FillResult> {
+  async fill(plan: FillPlan, options: FillOptions = {}): Promise<FillResult> {
     const onMissing = options.onMissing ?? 'keep';
-    const withoutValue = [...new Set(this.pages.flatMap((model) => model.matches)
-      .filter((match) => !normalizedValues.has(match.key))
-      .map((match) => match.label))];
-    if (onMissing === 'throw' && withoutValue.length > 0) {
-      throw new PdfPlaceholdersError('MISSING_VALUE', `No value was given for ${withoutValue.join(', ')}.`);
+    const found = this.pages.reduce((sum, model) => sum + model.matches.length, 0);
+    if (found !== plan.resolutions.length) {
+      throw new PdfPlaceholdersError('INVALID_PDF', 'The template did not read the same way twice, so it could not be filled.');
     }
-    if (onMissing === 'remove') {
-      for (const model of this.pages) {
-        for (const match of model.matches) {
-          if (!normalizedValues.has(match.key)) normalizedValues.set(match.key, '');
-        }
+    if (onMissing === 'throw') {
+      const missing = plan.occurrences
+        .filter((info) => plan.resolutions[info.id] === MISSING)
+        .sort((first, second) => first.rank - second.rank);
+      if (missing.length > 0) {
+        const named = missing.slice(0, MAX_NAMED_MISSING).map(({ label, match }) => {
+          return `${label.replace(/\s+/g, ' ')} (key "${match.key}", page ${match.page + 1})`;
+        });
+        const more = missing.length > named.length ? ` and ${missing.length - named.length} more` : '';
+        throw new PdfPlaceholdersError('MISSING_VALUE', `No value was given for ${named.join(', ')}${more}.`);
       }
     }
 
     const report: FillReport = { replaced: [], missingValues: [], unusedValues: [], warnings: [] };
-    const usedKeys = new Set<string>();
+    const written: { rank: number; entry: ReplacedPlaceholder }[] = [];
+    const missingKeys = new Set<string>();
+    const foundKeys = new Set<string>();
+    // The glyphs each line takes out of the stream for its own copy of the text.
+    const requested = new Set<PlacedGlyph>();
     const edits = new Map<ContentScope, ScopeEdits>();
     const editsFor = (scope: ContentScope): ScopeEdits => {
       let entry = edits.get(scope);
@@ -548,49 +834,79 @@ export class TemplateDocument {
     };
 
     for (const [pageIndex, model] of this.pages.entries()) {
-      const matches = model.matches.filter((match) => {
-        if (normalizedValues.has(match.key)) return true;
-        if (!report.missingValues.includes(match.key)) report.missingValues.push(match.key);
-        return false;
-      });
-
       const root = model.text.scopes[0];
-      const index = new GlyphIndex(model.text.glyphs);
-      for (const line of groupMatchesIntoLines(matches, index)) {
+      const pieces: Piece[] = [];
+      for (const match of model.matches) {
+        foundKeys.add(match.key);
+        const resolution = plan.resolutions[match.id];
+        // An untouched occurrence is not laid out, like a kept one: its glyphs stay in the stream
+        // and move with their line when another replacement shifts it.
+        if (resolution === UNTOUCHED) continue;
+        if (resolution === MISSING && onMissing !== 'remove') {
+          missingKeys.add(match.key);
+          continue;
+        }
+        const value = resolution === MISSING ? '' : resolution;
+        // A placeholder that spans lines keeps its value on the first one. The others are emptied,
+        // each with its own line, so the text after them closes up.
+        const parts = splitMatchByLine(match, this.indexOf(model));
+        parts.forEach((glyphs, position) => {
+          pieces.push({
+            id: match.id,
+            key: match.key,
+            label: match.label,
+            glyphs,
+            value: position === 0 ? match.before + value + match.after : '',
+            first: position === 0,
+          });
+        });
+      }
+      if (pieces.length === 0) continue;
+      const index = this.indexOf(model);
+      for (const line of groupMatchesIntoLines(pieces, index)) {
+        if (line.glyphs.length === 0) {
+          throw new PdfPlaceholdersError('INVALID_PDF', `The text of ${line.matches[0].label} is drawn in a way that is not supported, so it could not be replaced.`);
+        }
         const alignment = lineAlignment(line, model.page, requestedAlignment(line, options.align));
         const replacements: Replacement[] = [];
-        for (const match of line.matches) {
-          usedKeys.add(match.key);
-          replacements.push(await this.prepareReplacement(match, normalizedValues.get(match.key) ?? '', options, root));
-        }
+        for (const piece of line.matches) replacements.push(await this.prepareReplacement(piece, options, root));
         const scale = this.fitScale(line, replacements, alignment, model.page, options);
         const layout = this.layoutLine(line, replacements, alignment, scale, root);
 
-        const rootEdits = editsFor(root);
-        for (const run of layout.runs) {
-          const rename = (category: ResourceCategory, name: string) => (category === 'Pattern'
-            ? this.importPattern(name, run.scope, root, run.invocationCtm)
-            : this.importResource(category, name, category === 'Font' ? run.fontScope : run.scope, root));
-          const block = emitRun(run, root.ctmAt.get(run.insertAfter) ?? IDENTITY, rename);
-          rootEdits.insertions.set(run.insertAfter, [...(rootEdits.insertions.get(run.insertAfter) ?? []), ...block]);
-        }
+        for (const run of layout.runs) this.insertRun(run, root, editsFor(root));
         for (const glyph of layout.glyphs) {
+          requested.add(glyph);
           const { removals } = editsFor(glyph.scope);
           const existing = removals.get(glyph.opIndex) ?? [];
           const duplicate = existing.some((item) => item.elementIndex === glyph.elementIndex && item.byteStart === glyph.byteStart);
           if (!duplicate) removals.set(glyph.opIndex, [...existing, glyph]);
         }
         for (const replacement of replacements) {
-          report.replaced.push({ key: replacement.match.key, page: pageIndex, font: replacement.source, alignment, scale });
+          if (!replacement.match.first) continue;
+          const info = plan.occurrences[replacement.match.id];
+          written.push({
+            rank: info.rank,
+            entry: {
+              key: info.match.key,
+              text: info.match.text,
+              index: info.match.index,
+              page: pageIndex,
+              font: replacement.source,
+              alignment,
+              scale,
+            },
+          });
         }
       }
     }
 
+    this.restoreSharedText(edits, editsFor, requested);
+
     for (const [scope, scopeEdits] of edits) {
-      if (scope.invocations > 1 && !report.warnings.some((warning) => warning.code === 'REPEATED_TEXT_BLOCK')) {
+      if (scope.invocations > 1 && scopeEdits.removals.size > 0 && !report.warnings.some((warning) => warning.code === 'REPEATED_TEXT_BLOCK')) {
         report.warnings.push({
           code: 'REPEATED_TEXT_BLOCK',
-          message: 'A text block of the template is drawn more than once, so every copy of it receives the same value.',
+          message: 'A text block that was filled is drawn more than once, for example on several pages. Each copy was filled on its own.',
         });
       }
       const rewritten: Operation[] = [];
@@ -602,12 +918,127 @@ export class TemplateDocument {
       this.writeScope(scope, serializeContentStream(rewritten));
     }
 
-    report.unusedValues = [...normalizedValues.keys()].filter((key) => !usedKeys.has(key));
+    // Layout goes through the lines in drawing order, and moves merged lines to the end.
+    report.replaced = written.sort((first, second) => first.rank - second.rank).map((item) => item.entry);
+    report.missingValues = [...missingKeys];
+    report.unusedValues = plan.givenKeys.filter((key) => !foundKeys.has(key));
     const pdf = await this.document.save({ useObjectStreams: true });
     return { pdf, report };
   }
 
-  private fitScale(line: TextLine, replacements: Replacement[], alignment: ResolvedAlignment, page: PDFPage, options: FillOptions): number {
+  private insertRun(run: TextRun, root: ContentScope, rootEdits: ScopeEdits): void {
+    const rename = (category: ResourceCategory, name: string) => (category === 'Pattern'
+      ? this.importPattern(name, run.scope, root, run.invocationCtm)
+      : this.importResource(category, name, category === 'Font' ? run.fontScope : run.scope, root));
+    const block = emitRun(run, root.ctmAt.get(run.insertAfter) ?? IDENTITY, rename);
+    rootEdits.insertions.set(run.insertAfter, [...(rootEdits.insertions.get(run.insertAfter) ?? []), ...block]);
+  }
+
+  /**
+   * Every copy of a text box that is drawn more than once shares one content stream, so a glyph taken
+   * out for one copy is gone from all of them. This writes it back, in place, for each copy that did
+   * not ask for the change.
+   *
+   * The stream also makes up for a removed glyph with one adjustment. Where the copies need different
+   * ones, because they inherit different spacing, the text that follows the glyph is taken out as
+   * well and written back for every copy at its own position.
+   */
+  private restoreSharedText(
+    edits: Map<ContentScope, ScopeEdits>,
+    editsFor: (scope: ContentScope) => ScopeEdits,
+    requested: Set<PlacedGlyph>,
+  ): void {
+    const shared = new Map<ContentScope, Map<number, Map<number, PlacedGlyph[]>>>();
+    for (const [scope, scopeEdits] of edits) {
+      if (scope.invocations > 1 && scopeEdits.removals.size > 0) shared.set(scope, new Map());
+    }
+    if (shared.size === 0) return;
+
+    for (const model of this.pages) {
+      for (const glyph of model.text.glyphs) {
+        const byOperation = shared.get(glyph.scope);
+        if (!byOperation) continue;
+        let copies = byOperation.get(glyph.opIndex);
+        if (!copies) {
+          copies = new Map();
+          byOperation.set(glyph.opIndex, copies);
+        }
+        const position = streamPosition(glyph);
+        const list = copies.get(position);
+        if (list) list.push(glyph);
+        else copies.set(position, [glyph]);
+      }
+    }
+
+    const removedAt = new Map<ContentScope, Map<number, Set<number>>>();
+    for (const [scope, byOperation] of shared) {
+      const { removals } = editsFor(scope);
+      const removed = new Map<number, Set<number>>();
+      removedAt.set(scope, removed);
+      for (const [opIndex, glyphs] of removals) removed.set(opIndex, new Set(glyphs.map(streamPosition)));
+      const remove = (opIndex: number, after: number) => {
+        const positions = removed.get(opIndex) ?? new Set<number>();
+        const list = removals.get(opIndex) ?? [];
+        for (const [position, copies] of byOperation.get(opIndex) ?? []) {
+          if (position <= after || positions.has(position)) continue;
+          positions.add(position);
+          list.push(copies[0]);
+        }
+        if (list.length > 0) {
+          removed.set(opIndex, positions);
+          removals.set(opIndex, list);
+        }
+      };
+
+      for (const opIndex of [...removals.keys()].sort((first, second) => first - second)) {
+        const copiesAt = byOperation.get(opIndex);
+        let firstMismatch = Infinity;
+        for (const position of removed.get(opIndex) ?? []) {
+          // Compared by the adjustment that would be written, not by the advance: horizontal
+          // scaling can make the advances of two copies equal where their spacing differs.
+          let lowest = Infinity;
+          let highest = -Infinity;
+          for (const glyph of copiesAt?.get(position) ?? []) {
+            const kern = kernFor(glyph.advance, glyph.state);
+            lowest = Math.min(lowest, kern);
+            highest = Math.max(highest, kern);
+          }
+          if (highest - lowest > KERN_TOLERANCE) firstMismatch = Math.min(firstMismatch, position);
+        }
+        if (firstMismatch === Infinity) continue;
+        remove(opIndex, firstMismatch);
+        for (let next = opIndex + 1; next < scope.operations.length; next += 1) {
+          const { operator } = scope.operations[next];
+          if (SETS_TEXT_POSITION.has(operator)) break;
+          if (operator === 'Tj' || operator === 'TJ') remove(next, -1);
+        }
+      }
+    }
+
+    for (const model of this.pages) {
+      const root = model.text.scopes[0];
+      let group: PlacedGlyph[] = [];
+      const flush = () => {
+        if (group.length > 0) this.insertRun(runFromGlyphs(group, deviceMatrix(group[0]), 0), root, editsFor(root));
+        group = [];
+      };
+      for (const glyph of model.text.glyphs) {
+        const removed = removedAt.get(glyph.scope);
+        if (!removed || requested.has(glyph) || !removed.get(glyph.opIndex)?.has(streamPosition(glyph))) continue;
+        const previous = group[group.length - 1];
+        const continues = previous
+          && previous.sequence + 1 === glyph.sequence
+          && previous.invocation === glyph.invocation
+          && previous.opIndex === glyph.opIndex
+          && previous.state === glyph.state;
+        if (!continues) flush();
+        group.push(glyph);
+      }
+      flush();
+    }
+  }
+
+  private fitScale(line: TextLine<Piece>, replacements: Replacement[], alignment: ResolvedAlignment, page: PDFPage, options: FillOptions): number {
     const box = page.getCropBox();
     const ratio = options.maxWidthRatio ?? 0.9;
     const frameUnit = Math.hypot(line.frame[0], line.frame[1]);
@@ -633,7 +1064,7 @@ export class TemplateDocument {
     return Math.max(0.3, (maxWidth - fixedWidth) / full);
   }
 
-  private matchWidth(line: TextLine, match: PlaceholderMatch): number {
+  private matchWidth(line: TextLine<Piece>, match: TextMatch): number {
     const members = new Set(match.glyphs);
     const positions = line.glyphs.filter((item) => members.has(item.glyph));
     if (positions.length === 0) return 0;
@@ -641,7 +1072,7 @@ export class TemplateDocument {
   }
 
   private layoutLine(
-    line: TextLine,
+    line: TextLine<Piece>,
     replacements: Replacement[],
     alignment: ResolvedAlignment,
     scale: number,
