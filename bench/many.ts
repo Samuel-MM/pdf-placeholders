@@ -60,7 +60,7 @@ for (const count of counts) {
   console.log(`${count} pattern matches: load ${patternLoad}, fill ${firstFill}, second fill ${secondFill}, replaced ${first.report.replaced.length}`);
 }
 
-// Text boxes that are drawn on every page. A copy that is not filled has its text written back by its page.
+// Text boxes that are drawn on every page. A copy that is not filled is drawn from a copy of its box as it was.
 for (const [boxes, pages] of [[20, 200], [200, 20]] as const) {
   const bytes = await templateWithSharedBoxes(boxes, pages);
   const all: PlaceholderValues = Object.fromEntries(Array.from({ length: boxes }, (_, index) => [`k${index}`, `v${index}`]));

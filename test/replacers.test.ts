@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { TemplateDocument } from '../src/document.js';
 import { type MissingValueBehavior, PdfPlaceholdersError, type PlaceholderMatch, PdfTemplate, fillPdf } from '../src/index.js';
 import { compactTexts, fixture, locate, makePdf, rawPdf, widthOf } from './helpers.js';
 
@@ -228,10 +229,41 @@ describe('the text of an occurrence', () => {
     expect(seen).toEqual(['[first\nlast]']);
     expect(report.replaced.map((item) => item.text)).toEqual(['[first\nlast]']);
   });
+
+  it('cannot be written back with its line break, and the error says why', async () => {
+    const bytes = await rawPdf('BT /F1 18 Tf 40 300 Td (Dear [first) Tj 0 -24 Td (last] and more text) Tj ET');
+    const template = await PdfTemplate.load(bytes);
+    const error = await rejection(template.fill({ 'first last': ({ text }) => text.toUpperCase() }));
+    expect(error).toMatchObject({ code: 'MISSING_GLYPHS' });
+    expect((error as Error).message).toContain('it has a line break, and a value is written on one line');
+    expect((error as Error).message).not.toContain('font');
+
+    const { pdf } = await template.fill({ 'first last': ({ text }) => text.replace(/\s+/g, ' ').toUpperCase() });
+    expect(await compactTexts(pdf)).toEqual(['Dear[FIRSTLAST]andmoretext']);
+    // A character that no font has is still reported as one.
+    expect((await rejection(template.fill({ 'first last': '王小明' })) as Error).message).toContain('none of the available fonts');
+  });
 });
 
 describe('missing and untouched occurrences', () => {
   const twoKeys = () => makePdf([{ text: '[a] and [b]', x: 50, y: 300 }]);
+
+  it('keeps the document read at load for the next fill when a value is missing', async () => {
+    const template = await PdfTemplate.load(await twoKeys());
+    const open = vi.spyOn(TemplateDocument, 'open');
+    try {
+      const error = await rejection(template.fill({ a: 'One' }, { onMissing: 'throw' }));
+      expect(error).toMatchObject({ code: 'MISSING_VALUE' });
+      // The first fill that goes through uses what load read. Only the one after reads the PDF again.
+      const { pdf } = await template.fill({ a: 'One', b: 'Two' });
+      expect(open).not.toHaveBeenCalled();
+      await template.fill({ a: 'One', b: 'Two' });
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(await textsOf(pdf)).toEqual(['One and Two']);
+    } finally {
+      open.mockRestore();
+    }
+  });
 
   it('reports an occurrence without a value as on 0.2.0', async () => {
     const kept = await fillPdf(await twoKeys(), { a: 'One' });

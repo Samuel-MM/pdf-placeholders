@@ -81,6 +81,10 @@ export interface PlaceholderMatch extends FoundText {
  * - Return the occurrence's own `text` to leave it exactly as it is. Nothing is written, so the
  *   original kerning is kept, and {@link FillOptions.onMissing} does not apply.
  *
+ * `text` is what the PDF reads as, and not all of it can be written back. It has a line break where
+ * a delimited placeholder spans lines, and a value is written on one line. To build a value from it,
+ * replace the line break first, as in `text.replace(/\s+/g, ' ').toUpperCase()`.
+ *
  * An error thrown by the function rejects the fill with that same error.
  *
  * @example
@@ -108,15 +112,20 @@ export type PlaceholderValues = Record<string, PlaceholderValue | Replacer>;
  *   so text written with it is ignored.
  * - `REPEATED_TEXT_BLOCK`: a text block that was filled is drawn more than once, for example on several
  *   pages. Each copy is filled on its own. Text written for it is drawn by the page, after the block.
+ *   A copy in which nothing is filled is drawn as it was.
  * - `MATCH_SPANS_LINES`: matches of a pattern were left out because they span more than one line.
- * - `OVERLAPPING_MATCH`: matches of a pattern were left out because they share text with a match
- *   that starts earlier, or with one of a pattern or of the delimiters listed earlier.
+ * - `UNSUPPORTED_MATCH`: matches of a pattern were left out because their text is drawn in a way that
+ *   cannot be filled, such as mirrored text.
+ * - `OVERLAPPING_MATCH`: matches of a pattern, or delimited placeholders, were left out because they
+ *   share text with a match that starts earlier, or that starts together with them and comes from
+ *   the delimiters or from a pattern listed earlier.
  */
 export type PdfWarningCode =
   | 'NO_SELECTABLE_TEXT'
   | 'UNSUPPORTED_FONT_ENCODING'
   | 'REPEATED_TEXT_BLOCK'
   | 'MATCH_SPANS_LINES'
+  | 'UNSUPPORTED_MATCH'
   | 'OVERLAPPING_MATCH';
 
 /** A note about the template or the result that does not stop the work but may affect it. */
@@ -145,9 +154,10 @@ export interface LoadOptions {
    * delimited placeholder.
    *
    * A `RegExp` runs on the text returned by {@link PdfTemplate.searchText}, one page at a time. A
-   * string is matched literally, ignoring spacing. A match must sit on a single line. Where matches
-   * overlap, the one that starts first is kept; among those that start together, delimited
-   * placeholders come first, then the patterns in the order given. Matches left out are reported in
+   * string is matched literally: where it has a space, the text may have a gap or none, and where it
+   * has none, the text must have none. A match must sit on a single line. Where matches overlap, the
+   * one that starts first is kept; among those that start together, delimited placeholders come
+   * first, then the patterns in the order given. Matches left out are reported in
    * {@link PdfTemplate.warnings}.
    *
    * Names are normalised like keys, so two names that differ only in spacing are rejected. So is a

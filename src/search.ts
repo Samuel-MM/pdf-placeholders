@@ -148,6 +148,11 @@ function searchable(glyph: PlacedGlyph): string {
   return unicode.normalize('NFKC').replace(/\s+/g, ' ').trim();
 }
 
+/** Whether a piece of text starts with a combining mark, such as the accent U+0301. */
+function startsWithMark(text: string): boolean {
+  return text.charCodeAt(0) >= 0x300 && /^\p{M}/u.test(text);
+}
+
 /**
  * The text of a page as the patterns see it: the glyphs in the order the PDF draws them, with a
  * space where a reader sees a gap between words and a line break where a line ends. It also records
@@ -232,6 +237,8 @@ export class SearchText {
     const parts: string[] = [];
     let length = 0;
     let separator = '';
+    // The first glyph of the piece of text added last. An accent that joins it stands for it too.
+    let partStart = 0;
     let lineStart = 0;
     while (lineStart < count) {
       let lineEnd = lineStart + 1;
@@ -258,6 +265,20 @@ export class SearchText {
           ends[index] = length;
           continue;
         }
+        // An accent drawn as a glyph of its own reads as a combining mark. It joins the letter
+        // before it, as it does in a string, so that "é" is one character however the PDF draws it.
+        // The glyphs of the letter and of the accent then all stand for that character.
+        if (separator === '' && parts.length > 0 && startsWithMark(text)) {
+          const previous = parts[parts.length - 1];
+          const joined = (previous + text).normalize('NFKC');
+          if (joined.length < previous.length + text.length) {
+            parts[parts.length - 1] = joined;
+            length += joined.length - previous.length;
+            starts[index] = starts[partStart];
+            ends.fill(length, partStart, index + 1);
+            continue;
+          }
+        }
         if (length > 0 && separator !== '') {
           parts.push(separator);
           length += 1;
@@ -267,6 +288,7 @@ export class SearchText {
         parts.push(text);
         length += text.length;
         ends[index] = length;
+        partStart = index;
       }
       separator = '\n';
       lineStart = lineEnd;
@@ -401,13 +423,20 @@ export function patternOccurrences(glyphs: PlacedGlyph[], search: SearchText, pa
 }
 
 /**
- * Whether a pattern match can be filled as one line. Its text must have no line break, and layout
- * must see its glyphs as one line. Both are needed: the search text can break where layout does not,
- * as when the right half of a line is drawn before the left half, and layout can break where the
- * search text does not, because it measures gaps with the font size of the first glyph of the match.
+ * Why a pattern match cannot be filled, or `null` when it can.
+ *
+ * `unsupported`: layout has no line for the glyph the match starts at, because the advance of that
+ * glyph runs backwards, as in mirrored text. A fill would have nothing to rebuild around the value.
+ *
+ * `spans`: the match is not one line. Its text must have no line break, and layout must see its
+ * glyphs as one line. Both are needed: the search text can break where layout does not, as when the
+ * right half of a line is drawn before the left half, and layout can break where the search text
+ * does not, because it measures gaps with the font size of the first glyph of the match.
  */
-export function fitsOneLine(occurrence: Occurrence, index: GlyphIndex): boolean {
-  return !occurrence.text.includes('\n') && splitMatchByLine(occurrence, index).length === 1;
+export function matchProblem(occurrence: Occurrence, index: GlyphIndex): 'unsupported' | 'spans' | null {
+  if (index.lineAround(occurrence.glyphs[0]).glyphs.length === 0) return 'unsupported';
+  if (occurrence.text.includes('\n') || splitMatchByLine(occurrence, index).length !== 1) return 'spans';
+  return null;
 }
 
 export interface DroppedOccurrence {

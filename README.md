@@ -81,7 +81,8 @@ template.warnings;
 | `UNSUPPORTED_FONT_ENCODING` | A template font uses an encoding that is not supported yet; its text is ignored. |
 | `REPEATED_TEXT_BLOCK` | A text block that was filled is drawn more than once, for example on several pages. Each copy is filled on its own. |
 | `MATCH_SPANS_LINES` | Matches of a pattern span more than one line and were left out. |
-| `OVERLAPPING_MATCH` | Matches share text with a match that comes first and were left out. |
+| `UNSUPPORTED_MATCH` | Matches of a pattern are in text drawn in a way that cannot be filled, such as mirrored text, and were left out. |
+| `OVERLAPPING_MATCH` | Matches or placeholders share text with a match that comes first and were left out. |
 
 A warning about one page has a `page`. The two warnings about matches also have a `key`, the pattern name or placeholder key of the matches that were left out, and their message gives the number of matches.
 
@@ -115,16 +116,17 @@ template.searchText()[0];
 - There is one space where a reader sees a gap between words, whether or not the PDF has a space character there.
 - There is a line break (`\n`) where a line ends. A gap wider than one and a half times the font size also ends the line, so each cell of a table row is a line of its own.
 - The text follows the order in which the PDF draws it, which is not always reading order. `template.pageTexts()` gives reading order, but it is not what the patterns see.
-- The text is NFKC-normalised: the ligature `ﬁ` reads as `fi`, full-width digits read as ASCII digits and `™` reads as `TM`. A character that the PDF gives no text for reads as `\uFFFD` (`�`), which `.` matches.
+- The text is NFKC-normalised: the ligature `ﬁ` reads as `fi`, full-width digits read as ASCII digits and `™` reads as `TM`. An accent drawn as a glyph of its own, after its letter, joins it: `e` and then `´` read as `é`. A character that the PDF gives no text for reads as `\uFFFD` (`�`), which `.` matches.
 
 ### Rules
 
 - Every match on a page is found, with or without the `g` flag. Empty matches are skipped.
 - A match must sit on a single line. A match that spans lines is left out and reported with `MATCH_SPANS_LINES`. `\s` also matches a line break, so `/John\s+Smith/` matches a name that wraps, and that match is left out. `/John Smith/` only matches on one line.
+- A match in text that cannot be filled, such as mirrored text, is left out and reported with `UNSUPPORTED_MATCH`. A delimited placeholder in such text is kept, and filling it fails with `INVALID_PDF`.
 - Whitespace at the ends of a match is not part of it. `/\s+XX/` replaces `XX` and leaves the space before it.
 - Greedy patterns merge matches. `/\[.*\]/` on `[a] and [b]` is one match that covers both. Use `/\[[^\]]*\]/` or `/\[.*?\]/`.
-- Where two matches share text, the one that starts first is kept. Of two that start together, a delimited placeholder is kept, then the pattern listed first. The other is left out and reported with `OVERLAPPING_MATCH`.
-- A string is matched literally, ignoring spacing, and is case sensitive: `'ACME Ltda'` also matches `ACMELtda`.
+- Where two matches share text, the one that starts first is kept. Of two that start together, a delimited placeholder is kept, then the pattern listed first. The other is left out and reported with `OVERLAPPING_MATCH`. It can be a delimited placeholder, when a pattern match starts before it.
+- A string is matched literally and is case sensitive. Where the string has a space, the text may have a gap or none: `'ACME Ltda'` also matches `ACMELtda`. Where the string has no space, the text must have none: `'ACMELtda'` does not match `ACME Ltda`, and `'ACME'` does not match letter-spaced text that `searchText()` shows as `A C M E`. Write that one as `'A C M E'`, which matches both.
 - Pattern names are normalised like keys, so `'due date'` and `'duedate'` are one name and cannot both be given. A name made only of digits is rejected. A pattern can share its name with a delimited placeholder; the two then share a key and its value.
 - For text with emoji, or other characters that take two UTF-16 code units, use the `u` flag. Without it, a match that ends in the middle of such a character is widened to the whole character, but the regular expression still counts code units, so `/../g` and `/../gu` can match differently.
 
@@ -176,6 +178,12 @@ await template.fill({ date: ({ text }) => (text.endsWith('/2025') ? '01/01/2026'
 ```
 
 Only a function can leave an occurrence untouched. A plain value that equals the text is written again, which can move the text slightly, because the kerning of the original is not applied to new text.
+
+`text` is what the PDF reads as, and not all of it can be written back. Where a delimited placeholder spans lines, its `text` has a line break, and a value is written on one line: a value with a line break is rejected with `MISSING_GLYPHS`. To build a value from `text`, replace the line break first:
+
+```ts
+await template.fill({}, { replace: ({ text }) => text.replace(/\s+/g, ' ').toUpperCase() });
+```
 
 A function can be `async`. Each call is awaited before the next one is made. An error thrown by a function rejects `fill` with that same error. A result of any other type, such as an object, rejects with `INVALID_OPTIONS`.
 
@@ -341,7 +349,7 @@ For horizontal text, time grows linearly with the number of placeholders: a page
 ## Limitations
 
 - Values are not wrapped onto new lines; they are scaled down to fit instead. A delimited placeholder that spans lines gets its value on its first line, and the text after it closes up. A pattern match must sit on a single line.
-- Text that the library writes for a text box (form XObject) is drawn by the page, after the box. It is not clipped by the box, and it is drawn over anything the box draws later. That applies to the value, to text that moved with it, and to text put back for a copy of a shared box that was not changed.
+- Text that the library writes for a text box (form XObject) is drawn by the page, after the box. It is not clipped by the box, and it is drawn over anything the box draws later. That applies to the value and to text that moved with it. Where a box is drawn more than once and its copies are filled differently, it also applies to text that one filled copy keeps and another changes. A copy in which nothing is filled is drawn exactly as it was.
 - On a line with fewer than five letters, letter spacing cannot be told from gaps between words, so a short letter-spaced line can read as single letters in `searchText()`.
 - Kerning pairs are not applied to the new text.
 - Right alignment is detected only inside text boxes (form XObjects). Elsewhere, use `align: { key: 'end' }`.

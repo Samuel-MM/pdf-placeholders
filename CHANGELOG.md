@@ -15,14 +15,15 @@
 - `template.find(pattern)` locates text without making it a placeholder, for example the headings that tell the sections of a report apart.
 - `template.searchText()` returns the text of each page as the patterns see it, with a space where a reader sees a gap between words and a line break where a line ends.
 - Entries of `report.replaced` have `text`, the text that was replaced, and `index`, its position among the occurrences of its key.
-- Warning codes `MATCH_SPANS_LINES` and `OVERLAPPING_MATCH` for pattern matches that were left out, and an optional `key` on warnings.
+- Warning codes `MATCH_SPANS_LINES`, `UNSUPPORTED_MATCH` and `OVERLAPPING_MATCH` for matches that were left out, and an optional `key` on warnings.
 - Exported types `FoundText`, `PlaceholderMatch`, `PlaceholderValue` and `Replacer`.
 - The `MISSING_VALUE` error names each placeholder without a value, with its key and page.
+- The `MISSING_GLYPHS` error says so when a value cannot be written because it has a line break.
 
 ### Fixes
 
 - A placeholder that spans two lines, or a wide gap on one line, no longer leaves a gap where its second part was. The value goes on the first line and the text after the placeholder closes up.
-- A text box drawn more than once (a form XObject, as exported by Canva) no longer loses text when its copies are laid out differently, for example when one copy is centred on its page and another is not. Each copy is filled on its own.
+- A text box drawn more than once (a form XObject, as exported by Canva) no longer loses text when its copies are laid out differently, for example when one copy is centred on its page and another is not. Each copy is filled on its own, and a copy in which nothing is filled is drawn exactly as it was.
 - Text that follows a placeholder in a text box no longer shifts on a page that draws the box with other character or word spacing than another page.
 
 ### Performance

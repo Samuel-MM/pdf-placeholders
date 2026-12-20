@@ -235,8 +235,8 @@ describe('a text box that is drawn more than once', () => {
       expect(report.missingValues).toEqual(['n']);
       expect(report.warnings.map((warning) => warning.code)).toEqual(['REPEATED_TEXT_BLOCK']);
 
-      // Pages 2 and 3 changed nothing, but their text was taken out of the shared stream for the
-      // other pages and written back. A reader must see no difference.
+      // Pages 2 and 3 changed nothing, but the stream they share was changed for the other pages.
+      // They are drawn from a copy of the box as it was. A reader must see no difference.
       for (const index of [1, 2]) {
         const original = await renderPage(bytes, index);
         expect(inkIn(pixelsIn(original, 195, 30, 340, 56))).toBeGreaterThan(200);
@@ -247,6 +247,81 @@ describe('a text box that is drawn more than once', () => {
       const filled = await locate(pdf, '- Confidential', 4);
       expect(filled[3].x).toBeCloseTo(rest[3].x, 6);
       expect(filled[0].x - rest[0].x).toBeCloseTo(await widthOf('1', 12) - await widthOf('XX', 12), 2);
+    });
+  });
+
+  describe('a copy in which nothing is filled', () => {
+    type Box = { content: string; bbox: [number, number, number, number]; uses?: string[] };
+    const text = 'BT /F1 12 Tf 0 0 Td (Page XX - Confidential) Tj ET';
+    const wide: [number, number, number, number] = [0, -4, 300, 14];
+    const place = 'q 1 0 0 1 200 40 cm /F Do Q';
+    const boxes: [string, Record<string, Box>][] = [
+      ['cuts its text', { F: { content: text, bbox: [0, -4, 70, 14] } }],
+      ['draws over its text', { F: { content: `${text} 0.8 0.2 0.2 rg 60 -4 40 18 re f`, bbox: wide } }],
+      ['clips its text inside', { F: { content: `q 0 -4 50 18 re W n ${text} Q`, bbox: wide } }],
+      ['is drawn by another box that cuts it', { X: { content: text, bbox: wide }, F: { content: '/X Do', bbox: [0, -4, 70, 14], uses: ['X'] } }],
+    ];
+
+    it.each(boxes)('looks as it did when the box %s', async (_, forms) => {
+      const bytes = await rawPdf([place, place, place], { forms });
+      const template = await PdfTemplate.load(bytes, { patterns: { n: /XX/ } });
+      // Filled, kept for want of a value, and left untouched.
+      const { pdf, report } = await template.fill({ n: ({ page, text: own }) => [1, null, own][page] });
+      expect(report.replaced.map((item) => item.page)).toEqual([0]);
+      expect((await PdfTemplate.load(pdf)).pageTexts()).toEqual(['Page 1 - Confidential', 'Page XX - Confidential', 'Page XX - Confidential']);
+
+      // The fill takes "XX" and the text after it out of the stream that the three pages share. Text
+      // written back by the page would not be cut by the box, and would be drawn over what covers it.
+      for (const index of [1, 2]) {
+        const original = await renderPage(bytes, index);
+        expect(inkIn(pixelsIn(original, 195, 30, 340, 56))).toBeGreaterThan(100);
+        expect((await renderPage(pdf, index)).data).toEqual(original.data);
+      }
+    });
+
+    it('looks as it did beside a copy that is filled on the same page', async () => {
+      const forms = { F: { content: text, bbox: [0, -4, 70, 14] as [number, number, number, number] } };
+      const bytes = await rawPdf(`${place} q 1 0 0 1 200 140 cm /F Do Q`, { forms });
+      const template = await PdfTemplate.load(bytes, { patterns: { n: /XX/ } });
+      // In reading order the copy higher on the page comes first. It is the one drawn last.
+      const { pdf, report } = await template.fill({ n: ({ index, text: own }) => (index === 0 ? own : 7) });
+      expect(report.replaced.map((item) => item.index)).toEqual([1]);
+      expect((await PdfTemplate.load(pdf)).pageTexts()).toEqual(['Page XX - Confidential\nPage 7 - Confidential']);
+      const region = [195, 130, 400, 160] as const;
+      const original = pixelsIn(await renderPage(bytes), ...region);
+      expect(inkIn(original)).toBeGreaterThan(100);
+      expect(pixelsIn(await renderPage(pdf), ...region)).toEqual(original);
+    });
+
+    it('keeps a copy again when the template is a PDF that was filled this way before', async () => {
+      const bytes = await rawPdf([place, place, place], { forms: { F: { content: text, bbox: [0, -4, 70, 14] } } });
+      const fillPage = async (input: Uint8Array, wanted: number) => {
+        const template = await PdfTemplate.load(input, { patterns: { n: /XX/ } });
+        return (await template.fill({ n: ({ page, text: own }) => (page === wanted ? page + 1 : own) })).pdf;
+      };
+      // The first fill leaves pages 2 and 3 with a copy of the box under a name of its own. The
+      // second one changes that copy for page 2, and page 3 needs another name.
+      const once = await fillPage(bytes, 0);
+      const twice = await fillPage(once, 1);
+      expect((await PdfTemplate.load(twice)).pageTexts()).toEqual(['Page 1 - Confidential', 'Page 2 - Confidential', 'Page XX - Confidential']);
+      expect((await renderPage(twice, 2)).data).toEqual((await renderPage(bytes, 2)).data);
+    });
+
+    it('shares one copy of the box as it was between the pages that keep it', async () => {
+      const bytes = await rawPdf([place, place, place, place], { forms: { F: { content: text, bbox: wide } } });
+      const template = await PdfTemplate.load(bytes, { patterns: { n: /XX/ } });
+      const { pdf } = await template.fill({ n: ({ page, text: own }) => (page === 0 ? 1 : own) });
+      const document = await PDFDocument.load(pdf);
+      const drawn = document.getPages().map((item) => {
+        const content = new TextDecoder('latin1').decode(decodeStream(item.node.Contents() as PDFStream));
+        const name = /\/(\S+) Do/.exec(content)?.[1] ?? '';
+        const xObjects = item.node.Resources()?.lookup(PDFName.of('XObject'), PDFDict);
+        return xObjects?.get(PDFName.of(name));
+      });
+      expect(drawn[0]).toBeInstanceOf(PDFRef);
+      expect(drawn[1]).toBeInstanceOf(PDFRef);
+      expect(drawn[1]).not.toBe(drawn[0]);
+      expect(drawn.slice(2)).toEqual([drawn[1], drawn[1]]);
     });
   });
 

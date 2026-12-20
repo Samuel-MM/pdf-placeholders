@@ -1,4 +1,4 @@
-import { type FillPlan, MISSING, type Resolution, type SearchConfig, TemplateDocument, UNTOUCHED } from './document.js';
+import { type FillPlan, MISSING, type Resolution, type SearchConfig, TemplateDocument, UNTOUCHED, assertNoMissingValues } from './document.js';
 import { PdfPlaceholdersError } from './errors.js';
 import { DEFAULT_DELIMITERS, type Delimiters, type SearchPattern, literalRegex, normalizeKey, searchRegex } from './search.js';
 import type {
@@ -35,7 +35,7 @@ function isRegExp(value: unknown): value is RegExp {
   return Object.prototype.toString.call(value) === '[object RegExp]';
 }
 
-/** The regex the search runs for a pattern: a copy of a `RegExp`, or a literal string that ignores spacing. */
+/** The regex the search runs for a pattern: a copy of a `RegExp`, or a literal string whose spaces are optional. */
 function patternRegex(pattern: unknown, description: string): RegExp {
   if (isRegExp(pattern)) return searchRegex(pattern);
   if (typeof pattern === 'string' && pattern.trim().length > 0) return literalRegex(pattern);
@@ -49,8 +49,10 @@ function patternRegex(pattern: unknown, description: string): RegExp {
 function resolvePatterns(options: LoadOptions, delimiters: Delimiters | null): SearchPattern[] {
   const given = options.patterns;
   if (given === undefined) return [];
-  if (given === null || typeof given !== 'object' || Array.isArray(given)) {
-    throw new PdfPlaceholdersError('INVALID_OPTIONS', 'The patterns must be an object that maps each name to a regular expression or a piece of text.');
+  // A Map, a Set or a RegExp is an object too, but it has no entries to list, so its patterns would
+  // be ignored without a word.
+  if (Object.prototype.toString.call(given) !== '[object Object]') {
+    throw new PdfPlaceholdersError('INVALID_OPTIONS', 'The patterns must be a plain object that maps each name to a regular expression or a piece of text.');
   }
   const names = new Map<string, string>();
   const patterns: SearchPattern[] = [];
@@ -177,10 +179,11 @@ export class PdfTemplate {
    * debug a regular expression against this, not against {@link PdfTemplate.pageTexts}.
    *
    * The text follows the order in which the PDF draws it, which is not always reading order. It is
-   * NFKC-normalised, so `ﬁ` reads as `fi`. It has one space where a reader sees a gap between words,
-   * whether or not the PDF has a space character there, and a line break where a line ends. A gap
-   * wider than one and a half times the font size also ends the line, so each cell of a table row is
-   * a line of its own. A character the PDF gives no text for reads as `\uFFFD`.
+   * NFKC-normalised, so `ﬁ` reads as `fi`, and an accent drawn as a glyph of its own joins the letter
+   * before it. It has one space where a reader sees a gap between words, whether or not the PDF has
+   * a space character there, and a line break where a line ends. A gap wider than one and a half
+   * times the font size also ends the line, so each cell of a table row is a line of its own. A
+   * character the PDF gives no text for reads as `\uFFFD`.
    */
   searchText(): string[] {
     return this.inspection.searchText();
@@ -190,12 +193,14 @@ export class PdfTemplate {
    * Finds text without making it a placeholder, for example the headings that tell sections apart.
    *
    * It returns what the pattern would match as the only entry of {@link LoadOptions.patterns}, with
-   * the delimiters off, in reading order. A match that spans more than one line is left out, and so
-   * is one that shares a glyph, such as an `ﬁ` ligature, with an earlier match. To see why a match is
-   * missing, look at {@link PdfTemplate.searchText}. The matches are not compared with the
+   * the delimiters off, in reading order. A match that spans more than one line is left out. So is
+   * one in text that cannot be filled, such as mirrored text, and one that shares a glyph, such as an
+   * `ﬁ` ligature, with an earlier match. To see why a match is missing, look at
+   * {@link PdfTemplate.searchText}. The matches are not compared with the
    * placeholders or patterns of the template, and nothing is added to {@link PdfTemplate.warnings}.
    *
-   * @param pattern - A `RegExp`, run on the text of {@link PdfTemplate.searchText}, or a string, matched literally ignoring spacing.
+   * @param pattern - A `RegExp`, run on the text of {@link PdfTemplate.searchText}, or a string, matched literally. Where the
+   * string has a space, the text may have a gap or none.
    * @throws {@link PdfPlaceholdersError} with code `INVALID_OPTIONS` when the pattern is neither.
    *
    * @example
@@ -266,6 +271,9 @@ export class PdfTemplate {
         throw new PdfPlaceholdersError('INVALID_OPTIONS', `The function for "${match.key}" must return text, a number, null or undefined, but it returned ${Array.isArray(result) ? 'an array' : `a value of type ${typeof result}`}.`);
       }
     }
+
+    // Checked before a document is claimed: the one read at load can only be filled once.
+    if (options.onMissing === 'throw') assertNoMissingValues(plan);
 
     return guarded(async () => {
       const document = this.inspection.claim()

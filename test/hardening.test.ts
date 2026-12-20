@@ -234,6 +234,31 @@ describe('text that runs backwards', () => {
     expect(template.placeholders().map((item) => item.key)).toEqual(['name']);
   });
 
+  it.each([
+    ['mirrored with a negative horizontal scale', '/F1 18 Tf -100 Tz'],
+    ['drawn with a negative font size', '/F1 -18 Tf'],
+    ['whose letters advance backwards', '/F1 18 Tf -30 Tc'],
+  ])('leaves out a pattern match in text %s, and says so', async (_, setup) => {
+    const bytes = await rawPdf(`BT /F1 18 Tf 40 200 Td (Invoice 77) Tj ET BT ${setup} 300 300 Td (Total 123 units) Tj ET`);
+    const template = await PdfTemplate.load(bytes, { patterns: { n: /\d+/ } });
+    expect(template.searchText()).toEqual(['Invoice 77\nTotal 123 units']);
+    expect(template.placeholders().map((item) => item.label)).toEqual(['77']);
+    expect(template.find(/\d+/).map((item) => item.text)).toEqual(['77']);
+    expect(template.warnings).toEqual([{
+      code: 'UNSUPPORTED_MATCH',
+      message: '1 match of "n" on page 1 is in text that is drawn in a way that cannot be filled, such as mirrored text, and was left out.',
+      page: 0,
+      key: 'n',
+    }]);
+
+    // A match that was kept made every fill of the template fail, whatever its value.
+    const { pdf, report } = await template.fill({ n: '1' });
+    expect(report.replaced.map((item) => item.text)).toEqual(['77']);
+    await locate(pdf, 'Invoice 1');
+    await locate(pdf, 'Total 123 units', 0);
+    expect((await PdfTemplate.load(pdf)).searchText()[0]).toContain('Total 123 units');
+  });
+
   it('fills a placeholder whose space advances backwards, as before', async () => {
     // With -5 Tw at 12 pt the space moves the text position back by 1.66 pt.
     const { pdf } = await fillPdf(await rawPdf('BT /F1 12 Tf -5 Tw 40 300 Td (Dear [first last] tail) Tj ET'), { 'first last': 'Ana' });

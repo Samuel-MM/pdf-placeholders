@@ -166,7 +166,7 @@ describe('patterns and word gaps', () => {
     expect(await compactTexts(pdf)).toEqual(['Goodbye']);
   });
 
-  it('matches a literal string whatever the spacing, and escapes its special characters', async () => {
+  it('matches a literal string with a gap or none where it has a space, and escapes its special characters', async () => {
     const bytes = await makePdf([{ text: 'ACME Ltda owes R$ 5.00 (net) to ACMELtda, not R$ 5x00', x: 40, y: 300, size: 12 }]);
     const template = await PdfTemplate.load(bytes, { patterns: { company: 'ACME Ltda', amount: '  R$  5.00 (net) ' } });
     expect(template.placeholders().map((item) => [item.key, item.label])).toEqual([
@@ -174,6 +174,28 @@ describe('patterns and word gaps', () => {
       ['amount', 'R$ 5.00 (net)'],
       ['company', 'ACMELtda'],
     ]);
+  });
+
+  it('matches a literal string without a space only where the text has no gap', async () => {
+    // The last line is letter-spaced. With four letters, their spacing cannot be told from word gaps.
+    const bytes = await rawPdf('BT /F1 18 Tf 40 300 Td (ACME Ltda) Tj 0 -30 Td (ACMELtda) Tj 0 -30 Td [(A) -400 (C) -400 (M) -400 (E)] TJ ET');
+    const template = await PdfTemplate.load(bytes);
+    expect(template.searchText()).toEqual(['ACME Ltda\nACMELtda\nA C M E']);
+    const found = (pattern: string) => template.find(pattern).map((item) => item.text);
+    expect(found('ACMELtda')).toEqual(['ACMELtda']);
+    expect(found('ACME Ltda')).toEqual(['ACME Ltda', 'ACMELtda']);
+    expect(found('ACME')).toEqual(['ACME', 'ACME']);
+    expect(found('A C M E')).toEqual(['ACME', 'ACME', 'A C M E']);
+  });
+
+  it('finds a word whose accent is a glyph of its own, and takes the accent out with it', async () => {
+    // The acute accent (octal 264) is drawn back over the "e", and the text goes on where the "e" ended.
+    const bytes = await rawPdf('BT /F1 18 Tf 40 300 Td [(Jose) 444 (\\264) -111 ( Silva and Jos\\351 Souza)] TJ ET');
+    const template = await PdfTemplate.load(bytes, { patterns: { name: 'José' } });
+    expect(template.searchText()).toEqual(['José Silva and José Souza']);
+    expect(template.placeholders().map((item) => item.key)).toEqual(['name', 'name']);
+    const { pdf } = await template.fill({ name: 'Ana' });
+    expect(await textsOf(pdf)).toEqual(['Ana Silva and Ana Souza']);
   });
 
   it('drops a match that joins two halves of a line drawn right to left, although layout sees one line', async () => {
@@ -466,7 +488,7 @@ describe('overlaps', () => {
     expect(template.placeholders().map((item) => item.key)).toEqual(['greeting']);
     expect(template.warnings).toEqual([{
       code: 'OVERLAPPING_MATCH',
-      message: '1 match of "name" on page 1 shares text with a match of "greeting", which comes first, and was left out.',
+      message: '1 occurrence of the placeholder [name] on page 1 shares text with a match of "greeting", which comes first, and was left out.',
       page: 0,
       key: 'name',
     }]);
@@ -498,10 +520,32 @@ describe('overlaps', () => {
       },
       {
         code: 'OVERLAPPING_MATCH',
-        message: '3 matches of "number" on page 1 share text with a match of "note123", which comes first, and were left out.',
+        message: '3 matches of "number" on page 1 share text with the placeholder [note 1 2 3], which comes first, and were left out.',
         page: 0,
         key: 'number',
       },
+    ]);
+  });
+
+  it('names each delimited placeholder that a pattern match takes', async () => {
+    // Every delimited placeholder comes from the same matcher, so the two must not be counted as one.
+    const bytes = await makePdf([{ text: 'Ref[a] and Ref[b]', x: 40, y: 300 }]);
+    const template = await PdfTemplate.load(bytes, { patterns: { ref: /Ref\S+/ } });
+    expect(template.placeholders().map((item) => item.label)).toEqual(['Ref[a]', 'Ref[b]']);
+    expect(template.warnings).toEqual(['a', 'b'].map((key) => ({
+      code: 'OVERLAPPING_MATCH',
+      message: `1 occurrence of the placeholder [${key}] on page 1 shares text with a match of "ref", which comes first, and was left out.`,
+      page: 0,
+      key,
+    })));
+  });
+
+  it('says that a placeholder comes first when a pattern of the same name loses to it', async () => {
+    const bytes = await makePdf([{ text: 'Sum [total] here', x: 40, y: 300 }]);
+    const template = await PdfTemplate.load(bytes, { patterns: { total: /total/ } });
+    expect(template.placeholders().map((item) => item.label)).toEqual(['[total]']);
+    expect(template.warnings.map((warning) => warning.message)).toEqual([
+      '1 match of "total" on page 1 shares text with the placeholder [total], which comes first, and was left out.',
     ]);
   });
 
@@ -550,6 +594,11 @@ describe('pattern names and keys', () => {
     await optionsError(load({ patterns: { number: 5 } }));
     await optionsError(load({ patterns: { nothing: null } }));
     await optionsError(load({ patterns: [/a/] }));
+    // These are objects without entries to list. Their patterns would be ignored without a word.
+    await optionsError(load({ patterns: new Map([['number', /\d+/]]) }));
+    await optionsError(load({ patterns: new Set([/\d+/]) }));
+    await optionsError(load({ patterns: /\d+/ }));
+    await optionsError(load({ patterns: 'number' }));
     await optionsError(load({ patterns: { ' ': /a/ } }));
     await optionsError(load({ delimiters: false }));
     await optionsError(load({ delimiters: false, patterns: {} }));
@@ -560,6 +609,12 @@ describe('pattern names and keys', () => {
     // JavaScript lists keys made of digits first, so their order in the code would not count.
     expect((await optionsError(load({ patterns: { word: /a/, 2026: /b/ } }))).message).toContain('"2026"');
     await optionsError(load({ patterns: { ' 0 7 ': /b/ } }));
+  });
+
+  it('accepts patterns in an object without a prototype', async () => {
+    const patterns = Object.assign(Object.create(null) as Record<string, RegExp>, { number: /\d+/ });
+    const template = await PdfTemplate.load(await makePdf([{ text: '[a] 123', x: 40, y: 300 }]), { patterns });
+    expect(template.placeholders().map((item) => item.key)).toEqual(['a', 'number']);
   });
 
   it('still fills a delimited placeholder whose key is made of digits', async () => {

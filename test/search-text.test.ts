@@ -53,8 +53,16 @@ describe('word gaps', () => {
 
   it('keeps a word whole when an accent is drawn back over a wide letter', async () => {
     // "W" is 0.944 em wide. The acute accent (octal 264) is drawn 0.64 em back, over the letter, and
-    // the next letter then starts where the "W" ended. NFKC gives the accent as a combining mark.
-    expect(await searchOf('BT /F1 18 Tf 40 300 Td [(W) 640 (\\264) -307 (orld)] TJ ET')).toBe('W\u0301orld');
+    // the next letter then starts where the "W" ended. NFKC gives the accent as a combining mark,
+    // which joins its letter: the two glyphs read as U+1E82.
+    expect(await searchOf('BT /F1 18 Tf 40 300 Td [(W) 640 (\\264) -307 (orld)] TJ ET')).toBe('\u1E82orld');
+  });
+
+  it('joins an accent only with a letter drawn just before it', async () => {
+    // After a space the accent stands alone, and at the start of a line there is no letter before it.
+    expect(await searchOf('BT /F1 18 Tf 40 300 Td (Jose \\264 and) Tj 0 -30 Td (\\264Jose) Tj ET')).toBe('Jose \u0301 and\n\u0301Jose');
+    // An accent with no composed form for its letter stays a mark of its own.
+    expect(await searchOf('BT /F1 18 Tf 40 300 Td [(x) 400 (\\264) -67 (y)] TJ ET')).toBe('x\u0301y');
   });
 
   it('starts a new line when the right half of a line is drawn before the left half', async () => {
