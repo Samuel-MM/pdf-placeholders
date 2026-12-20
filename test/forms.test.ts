@@ -9,7 +9,7 @@ import {
   PDFStream,
   StandardFonts,
   drawObject,
-} from 'pdf-lib';
+} from '@pdfme/pdf-lib';
 import { describe, expect, it } from 'vitest';
 
 import { decodeStream } from '../src/fonts.js';

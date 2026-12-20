@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import fontkit from '@pdf-lib/fontkit';
-import { PDFDocument, rgb } from 'pdf-lib';
+import { PDFDocument, rgb } from '@pdfme/pdf-lib';
 
 const root = path.resolve(import.meta.dirname, '..');
 const fontsDir = path.join(root, 'test', 'fixtures', 'fonts');

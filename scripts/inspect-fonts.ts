@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 
-import { PDFDict, PDFDocument, PDFName } from 'pdf-lib';
+import { PDFDict, PDFDocument, PDFName } from '@pdfme/pdf-lib';
 
 const bytes = readFileSync(process.argv[2]);
 const document = await PDFDocument.load(bytes, { updateMetadata: false });

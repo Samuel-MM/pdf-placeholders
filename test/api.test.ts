@@ -143,3 +143,16 @@ describe('errors', () => {
     expect((await errorOf(fillPdf(bytes, { a: 'x' }, { maxWidthRatio: 2 }))).code).toBe('INVALID_OPTIONS');
   });
 });
+
+describe('custom fonts', () => {
+  it('keeps the text of a letter that an earlier document used only with an accent', async () => {
+    // "ú" is drawn with the glyph of "u" and the glyph of the accent. A parsed font is reused from one
+    // fill to the next, and the "u" it met inside "ú" must still read as "u" when it is used on its own.
+    const lato = font('Lato-Regular.ttf');
+    const fill = async (value: string) => fillPdf(await makePdf([{ text: '[a]', x: 50, y: 200 }]), { a: value }, { fallbackFont: lato });
+    await fill('ú ł');
+    const { pdf, report } = await fill('um ł');
+    expect(report.replaced[0].font).toBe('custom');
+    expect(await textOf(pdf)).toBe('umł');
+  });
+});

@@ -37,7 +37,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: [18, 20]
+        # The oldest releases that can load an ES module with require(), which @pdfme/pdf-lib needs.
+        node: ['20.19.0', '22.12.0']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

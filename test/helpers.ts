@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb } from '@pdfme/pdf-lib';
 
 export const fixturesDir = path.resolve(import.meta.dirname, 'fixtures');
 const privateFixturesDir = path.join(fixturesDir, 'private');
