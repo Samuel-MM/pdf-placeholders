@@ -1,4 +1,4 @@
-import fontkit from '@pdf-lib/fontkit';
+import * as fontkit from 'fontkit';
 import type { PDFDocument } from '@pdfme/pdf-lib';
 
 type Fontkit = Parameters<PDFDocument['registerFontkit']>[0];
@@ -27,12 +27,26 @@ export function coversText(data: Uint8Array, text: string): boolean {
   return true;
 }
 
+/**
+ * Parses a font file. fontkit returns a collection for a `.ttc` file, and `null` for a name that a
+ * collection does not hold. Neither can be embedded as a font.
+ */
+function parse(data: Uint8Array, postscriptName?: string): FontkitFont {
+  // fontkit reads any Uint8Array. Its type declarations still ask for a Buffer.
+  const bytes = data as Buffer;
+  const font = postscriptName ? fontkit.create(bytes, postscriptName) : fontkit.create(bytes);
+  if (!font) throw new Error(`The font collection has no font named ${postscriptName}.`);
+  if (!('hasGlyphForCodePoint' in font)) throw new Error('The file is a collection of fonts, not a single font.');
+  // fontkit and pdf-lib each describe a font with types of their own.
+  return font as unknown as FontkitFont;
+}
+
 export const cachedFontkit: Fontkit = {
   create(data: Uint8Array, postscriptName?: string): FontkitFont {
-    if (postscriptName) return fontkit.create(data, postscriptName);
+    if (postscriptName) return parse(data, postscriptName);
     let font = parsedFonts.get(data);
     if (!font) {
-      font = fontkit.create(data);
+      font = parse(data);
       parsedFonts.set(data, font);
     }
     return font;

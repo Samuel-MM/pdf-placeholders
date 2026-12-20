@@ -23,6 +23,7 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm smoke
+      - run: pnpm smoke:bundle
       - run: pnpm check:package
       - if: matrix.node == 24
         run: pnpm pack --pack-destination packed
@@ -51,9 +52,9 @@ jobs:
       - name: Install the packed library in an empty project
         run: |
           mkdir consumer
-          cp scripts/smoke.mjs scripts/smoke.cjs test/fixtures/pdflib-basic.pdf consumer/
+          cp scripts/smoke.mjs scripts/smoke.cjs test/fixtures/pdflib-basic.pdf test/fixtures/fonts/Lato-Regular.ttf consumer/
           cd consumer
           npm init -y
           npm install ../packed/*.tgz
       - working-directory: consumer
-        run: node smoke.mjs pdflib-basic.pdf && node smoke.cjs pdflib-basic.pdf
+        run: node smoke.mjs pdflib-basic.pdf Lato-Regular.ttf && node smoke.cjs pdflib-basic.pdf Lato-Regular.ttf

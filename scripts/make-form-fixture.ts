@@ -1,8 +1,9 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-import fontkit from '@pdf-lib/fontkit';
 import { PDFDocument, rgb } from '@pdfme/pdf-lib';
+
+import { cachedFontkit } from '../src/fontkitCache.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const fontsDir = path.join(root, 'test', 'fixtures', 'fonts');
@@ -28,7 +29,7 @@ const boxes: TextBox[] = [
 
 async function textBoxPage(box: TextBox): Promise<Uint8Array> {
   const document = await PDFDocument.create();
-  document.registerFontkit(fontkit);
+  document.registerFontkit(cachedFontkit);
   const font = await document.embedFont(readFileSync(path.join(fontsDir, box.font)), { subset: true });
   const height = box.size * 1.6;
   const page = document.addPage([BOX_WIDTH, height]);
