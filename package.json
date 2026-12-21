@@ -1,6 +1,6 @@
 {
   "name": "pdf-placeholders",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Find and replace text in PDF templates with Node.js. Fill [placeholders] in place, keeping backgrounds, fonts and layout, with no white boxes.",
   "keywords": [
     "pdf",
