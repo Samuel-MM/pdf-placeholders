@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.0
+
+### Changed
+
+- `template.placeholders()` and `report.replaced` are in reading order: page by page, top to bottom, then left to right. Before, they followed the order in which the PDF draws the text, and `report.replaced` listed lines that were merged last.
+- The message of the `REPEATED_TEXT_BLOCK` warning changed, because the copies of a text block no longer have to receive the same value.
+
+### Added
+
+- Regular expressions: the `patterns` load option finds text that has no delimiters, by name, such as `{ total: /(?<=Page \d+ of )XX/ }`. A string is matched literally. Every match is filled, aligned and reported like a delimited placeholder. `delimiters: false` looks for patterns only.
+- Replacement functions: a value can be a function that is called for each occurrence, in reading order, with its `text`, `captures`, `groups`, `index`, `count`, page, position and font. It returns the text to write, `null` to mark the occurrence as missing, or the `text` it was given to leave the occurrence untouched. It can be `async`.
+- The `replace` fill option, a function for every occurrence whose key has no value.
+- `template.find(pattern)` locates text without making it a placeholder, for example the headings that tell the sections of a report apart.
+- `template.searchText()` returns the text of each page as the patterns see it, with a space where a reader sees a gap between words and a line break where a line ends.
+- Entries of `report.replaced` have `text`, the text that was replaced, and `index`, its position among the occurrences of its key.
+- Warning codes `MATCH_SPANS_LINES`, `UNSUPPORTED_MATCH` and `OVERLAPPING_MATCH` for matches that were left out, and an optional `key` on warnings.
+- Exported types `FoundText`, `PlaceholderMatch`, `PlaceholderValue` and `Replacer`.
+- The `MISSING_VALUE` error names each placeholder without a value, with its key and page.
+- The `MISSING_GLYPHS` error says so when a value cannot be written because it has a line break.
+
+### Fixes
+
+- A placeholder that spans two lines, or a wide gap on one line, no longer leaves a gap where its second part was. The value goes on the first line and the text after the placeholder closes up.
+- A text box drawn more than once (a form XObject, as exported by Canva) no longer loses text when its copies are laid out differently, for example when one copy is centred on its page and another is not. Each copy is filled on its own, and a copy in which nothing is filled is drawn exactly as it was.
+- Text that follows a placeholder in a text box no longer shifts on a page that draws the box with other character or word spacing than another page.
+
+### Performance
+
+- `load` builds the text that patterns search for every template, so it takes longer: a page with 4000 placeholders loads in about 60 ms instead of 35 ms. Filling it takes about 6% longer.
+- Patterns are searched again on every fill after the first one, because each fill reads the PDF again.
+
 ## 0.3.0
 
 ### Breaking changes

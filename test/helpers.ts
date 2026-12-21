@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { PDFDocument, StandardFonts, rgb } from '@pdfme/pdf-lib';
+import { PDFDocument, PDFName, type PDFRef, StandardFonts, rgb } from '@pdfme/pdf-lib';
+
+import { type FoundText, PdfTemplate } from '../src/index.js';
 
 export const fixturesDir = path.resolve(import.meta.dirname, 'fixtures');
 const privateFixturesDir = path.join(fixturesDir, 'private');
@@ -117,3 +119,93 @@ export const ENCRYPTED_PDF = new TextEncoder().encode([
   'trailer << /Root 1 0 R /Encrypt 3 0 R >>',
   '%%EOF',
 ].join('\n'));
+
+export interface RawForm {
+  content: string;
+  bbox: [number, number, number, number];
+  matrix?: [number, number, number, number, number, number];
+  /** Names of other forms of the same document that this one draws. They must be listed before it. */
+  uses?: string[];
+}
+
+export interface RawPdfOptions {
+  size?: [number, number];
+  /** Standard fonts by resource name. `F1` is Helvetica unless it is given. */
+  fonts?: Record<string, StandardFonts>;
+  /** Resource name of a font whose character code 1 reads as the emoji U+1F600. */
+  emojiFont?: string;
+  /** Form XObjects by resource name, available to every page and to the forms listed after them. */
+  forms?: Record<string, RawForm>;
+}
+
+const EMOJI_CMAP = [
+  '/CIDInit /ProcSet findresource begin 12 dict begin begincmap',
+  '/CMapName /Emoji def /CMapType 2 def',
+  '1 begincodespacerange <00> <FF> endcodespacerange',
+  '1 beginbfchar <01> <D83DDE00> endbfchar',
+  'endcmap CMapName currentdict /CMap defineresource pop end end',
+].join('\n');
+
+/** Builds a PDF from hand-written content streams, one per page, to control exactly how text is drawn. */
+export async function rawPdf(pages: string | string[], options: RawPdfOptions = {}): Promise<Uint8Array> {
+  const document = await PDFDocument.create();
+  const { context } = document;
+  const fonts: Record<string, PDFRef> = {};
+  for (const [name, standard] of Object.entries({ F1: StandardFonts.Helvetica, ...options.fonts })) {
+    fonts[name] = (await document.embedFont(standard)).ref;
+  }
+  if (options.emojiFont) {
+    fonts[options.emojiFont] = context.register(context.obj({
+      Type: 'Font',
+      Subtype: 'Type1',
+      BaseFont: 'Helvetica',
+      Encoding: { Type: 'Encoding', BaseEncoding: 'WinAnsiEncoding', Differences: [1, 'bullet'] },
+      ToUnicode: context.register(context.stream(EMOJI_CMAP)),
+    }));
+  }
+  const forms: Record<string, PDFRef> = {};
+  for (const [name, form] of Object.entries(options.forms ?? {})) {
+    const used = Object.fromEntries((form.uses ?? []).map((other) => [other, forms[other]]));
+    forms[name] = context.register(context.stream(form.content, {
+      Type: 'XObject',
+      Subtype: 'Form',
+      BBox: form.bbox,
+      ...(form.matrix ? { Matrix: form.matrix } : {}),
+      Resources: { Font: fonts, ...(form.uses ? { XObject: used } : {}) },
+    }));
+  }
+  for (const content of Array.isArray(pages) ? pages : [pages]) {
+    const page = document.addPage(options.size ?? [600, 400]);
+    for (const [name, ref] of Object.entries(fonts)) page.node.setFontDictionary(PDFName.of(name), ref);
+    for (const [name, ref] of Object.entries(forms)) page.node.setXObject(PDFName.of(name), ref);
+    page.node.set(PDFName.of('Contents'), context.register(context.stream(content)));
+  }
+  return document.save();
+}
+
+/** Where a piece of text is in a PDF, found with `PdfTemplate.find`. Fails unless it is there exactly `count` times. */
+export async function locate(pdf: Uint8Array, pattern: RegExp | string, count = 1): Promise<FoundText[]> {
+  const found = (await PdfTemplate.load(pdf)).find(pattern);
+  if (found.length !== count) {
+    throw new Error(`Expected ${count} of ${String(pattern)} but found ${found.length}: ${JSON.stringify(found.map((item) => item.text))}`);
+  }
+  return found;
+}
+
+/** The text of every page, without spacing. */
+export async function compactTexts(pdf: Uint8Array): Promise<string[]> {
+  return (await PdfTemplate.load(pdf)).pageTexts().map(compact);
+}
+
+let helvetica: Promise<{ widthOfTextAtSize: (text: string, size: number) => number }> | undefined;
+
+/**
+ * The width of text as a content stream draws it in a standard font: the sum of the glyph widths.
+ * pdf-lib adds kerning pairs when it measures a string, and a `Tj` does not.
+ */
+export async function widthOf(text: string, size: number, font: StandardFonts = StandardFonts.Helvetica): Promise<number> {
+  const embedded = font === StandardFonts.Helvetica
+    ? await (helvetica ??= PDFDocument.create().then((document) => document.embedFont(StandardFonts.Helvetica)))
+    : await (await PDFDocument.create()).embedFont(font);
+  return [...text].reduce((sum, char) => sum + embedded.widthOfTextAtSize(char, size), 0);
+}
