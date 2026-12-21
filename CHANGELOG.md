@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+### Breaking changes
+
+- Node.js 20.19 or newer is required, and on Node 22 it must be 22.12 or newer. The library now depends on a package that is published as an ES module only, and older Node versions cannot load it with `require()`. Node 18 reached its end of life in April 2025.
+
+### Changed
+
+- pdf-lib, which has had no release since 2021, is replaced by `@pdfme/pdf-lib`, a fork that is still maintained. The public API is the same, and filled PDFs look the same.
+- `@pdf-lib/fontkit`, a fork last changed in 2020, is replaced by `fontkit` 2, the library it was forked from. Fills that embed a font take about a quarter less time.
+
+### Fixes
+
+- Text written with a font from `fonts` or `fallbackFont` can be searched and copied in full. Before, a letter could be missing from the text of a filled PDF, though it was drawn, when an earlier fill in the same process had used that letter only with an accent: after a value with "ú" and no "u", later documents lost their "u".
+- A value written with a font from `fonts` or `fallbackFont` no longer loses letters when the font file stores its glyphs at odd offsets, as San Francisco and STIX Two Text do. Before, only some of the letters were drawn.
+
 ## 0.2.0
 
 ### Breaking changes

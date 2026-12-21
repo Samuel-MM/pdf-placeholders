@@ -22,7 +22,7 @@ pdf-placeholders rewrites the page content itself. It finds the characters of th
 npm install pdf-placeholders
 ```
 
-Node.js 18 or newer. Works with ESM and CommonJS, and ships its own type definitions.
+Node.js 20.19 or newer (on Node 22, 22.12 or newer). Works with ESM and CommonJS, and ships its own type definitions.
 
 ## Quick start
 
@@ -173,7 +173,7 @@ try {
 4. The characters of the placeholder are removed from their operations. The space they took is kept, so nothing else on the page moves.
 5. The value is written at the same baseline, with the same color, letter spacing and transparency. When the value is longer or shorter, the rest of the line moves with it and centered lines stay centered.
 
-The page is never rendered, so there is no canvas, no native dependency and no headless browser. It runs on [pdf-lib](https://github.com/Hopding/pdf-lib) for reading and writing the file and [fontkit](https://github.com/foliojs/fontkit) for embedding fonts.
+The page is never rendered, so there is no canvas, no native dependency and no headless browser. It runs on [@pdfme/pdf-lib](https://www.npmjs.com/package/@pdfme/pdf-lib), a maintained fork of pdf-lib, for reading and writing the file and [fontkit](https://github.com/foliojs/fontkit) for embedding fonts.
 
 ## Tested with
 
@@ -203,6 +203,10 @@ For horizontal text, time grows linearly with the number of placeholders: a page
 - Text converted to outlines (shapes) cannot be found. `template.warnings` reports pages without selectable text.
 - Password protected PDFs are rejected.
 - Node.js only for now.
+
+## Upgrading from 0.2
+
+Version 0.3 needs Node.js 20.19 or newer, and on Node 22 it needs 22.12 or newer. It depends on a package that is published as an ES module only, and older Node versions cannot load it with `require()`.
 
 ## Upgrading from 0.1
 

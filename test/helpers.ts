@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb } from '@pdfme/pdf-lib';
 
 export const fixturesDir = path.resolve(import.meta.dirname, 'fixtures');
 const privateFixturesDir = path.join(fixturesDir, 'private');
@@ -29,6 +29,63 @@ export const testFonts = {
   'Montserrat-Regular': font('Montserrat-Regular.ttf'),
   'Montserrat-SemiBold': font('Montserrat-SemiBold.ttf'),
 };
+
+/**
+ * A copy of a TrueType font in which every glyph takes an odd number of bytes, so that glyphs start
+ * at odd offsets. San Francisco and STIX Two Text, among others, are stored like this.
+ */
+export function withUnalignedGlyphs(source: Uint8Array): Uint8Array {
+  const input = Buffer.from(source);
+  const tableCount = input.readUInt16BE(4);
+  const tables = new Map<string, Buffer>();
+  for (let index = 0; index < tableCount; index += 1) {
+    const record = 12 + index * 16;
+    const offset = input.readUInt32BE(record + 8);
+    tables.set(input.toString('latin1', record, record + 4), input.subarray(offset, offset + input.readUInt32BE(record + 12)));
+  }
+  const table = (tag: string): Buffer => {
+    const found = tables.get(tag);
+    if (!found) throw new Error(`The font has no ${tag} table`);
+    return found;
+  };
+
+  const glyf = table('glyf');
+  const loca = table('loca');
+  const head = Buffer.from(table('head'));
+  const LOCA_FORMAT = 50;
+  const longOffsets = head.readInt16BE(LOCA_FORMAT) !== 0;
+  const offsetOf = (glyph: number): number => (longOffsets ? loca.readUInt32BE(glyph * 4) : loca.readUInt16BE(glyph * 2) * 2);
+  const glyphCount = table('maxp').readUInt16BE(4);
+  const glyphs: Buffer[] = [];
+  const offsets = Buffer.alloc((glyphCount + 1) * 4);
+  let end = 0;
+  for (let glyph = 0; glyph < glyphCount; glyph += 1) {
+    const data = glyf.subarray(offsetOf(glyph), offsetOf(glyph + 1));
+    // A glyph without an outline stays empty. Any other glyph gets a byte of padding when its length is even.
+    const stored = data.length > 0 && data.length % 2 === 0 ? Buffer.concat([data, Buffer.alloc(1)]) : data;
+    offsets.writeUInt32BE(end, glyph * 4);
+    glyphs.push(stored);
+    end += stored.length;
+  }
+  offsets.writeUInt32BE(end, glyphCount * 4);
+  // Offsets of four bytes can be odd. Offsets of two bytes hold half the position, so they cannot.
+  head.writeInt16BE(1, LOCA_FORMAT);
+  tables.set('glyf', Buffer.concat(glyphs)).set('loca', offsets).set('head', head);
+
+  // The table checksums are left as they were. Nothing that reads the font here checks them.
+  const directory = Buffer.from(input.subarray(0, 12 + tableCount * 16));
+  const parts: Buffer[] = [directory];
+  let position = directory.length;
+  [...tables.values()].forEach((data, index) => {
+    const record = 12 + index * 16;
+    directory.writeUInt32BE(position, record + 8);
+    directory.writeUInt32BE(data.length, record + 12);
+    const padding = Buffer.alloc((4 - (data.length % 4)) % 4);
+    parts.push(data, padding);
+    position += data.length + padding.length;
+  });
+  return new Uint8Array(Buffer.concat(parts));
+}
 
 export const certificateValues = {
   'Nome do Aluno': 'Maria Clara Antunes de Souza',

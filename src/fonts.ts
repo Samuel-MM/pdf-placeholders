@@ -8,7 +8,7 @@ import {
   PDFRawStream,
   PDFStream,
   decodePDFRawStream,
-} from 'pdf-lib';
+} from '@pdfme/pdf-lib';
 
 import { parseToUnicode } from './toUnicode.js';
 

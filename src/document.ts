@@ -10,7 +10,7 @@ import {
   PDFRef,
   PDFStream,
   StandardFonts,
-} from 'pdf-lib';
+} from '@pdfme/pdf-lib';
 
 import { type Operation, type Token, bytesToken, parseContentStream, serializeContentStream } from './contentStream.js';
 import { PdfPlaceholdersError } from './errors.js';

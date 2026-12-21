@@ -1,4 +1,4 @@
-import { PDFArray, PDFDocument, PDFName, PDFRef, StandardFonts, drawObject } from 'pdf-lib';
+import { PDFArray, PDFDocument, PDFName, PDFRef, StandardFonts, drawObject } from '@pdfme/pdf-lib';
 import { describe, expect, it } from 'vitest';
 
 import { PdfPlaceholdersError, PdfTemplate, fillPdf } from '../src/index.js';

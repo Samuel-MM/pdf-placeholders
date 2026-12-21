@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb } from '@pdfme/pdf-lib';
 
 import { PdfTemplate, fillPdf } from '../src/index.js';
 import { certificateValues as values, fixturesDir, testFonts as fonts } from '../test/helpers.js';
