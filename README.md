@@ -10,7 +10,7 @@
 
 Design a template anywhere (Canva, Word, Google Docs, Figma, Illustrator, LibreOffice, a browser), type `[Student Name]` where the value should go, export it as a regular PDF and generate personalized documents from your server. Certificates, diplomas, invoices, contracts, badges, tickets and letters, in bulk. No Acrobat form fields, no paid SDK, no headless browser, no native dependencies.
 
-Text without delimiters can be found with [regular expressions](#regular-expressions).
+Text without delimiters can be found with [regular expressions](#regular-expressions), and a value can be a [function](#replacement-functions) that is called for each occurrence, for example to write `Page 2 of 3` with the page count of each section.
 
 ## Why
 
@@ -68,7 +68,7 @@ Useful to validate an uploaded template before saving it.
 ```ts
 const template = await PdfTemplate.load(bytes);
 
-template.placeholders();
+template.placeholders();   // every occurrence, in reading order
 // [{ key: 'StudentName', label: '[Student Name]', page: 0, x: 255.9, y: 325.7, fontName: 'Montserrat-SemiBold', fontSize: 38 }, ...]
 
 template.warnings;
@@ -136,6 +136,77 @@ The first fill uses the search done by `load`. Every later fill of the same temp
 
 Patterns run on text taken from the PDF. Where users upload the templates, a pattern with heavy backtracking, such as `/(a+)+$/`, can be slowed down by a crafted file. Keep the patterns for uploaded templates simple.
 
+## Replacement functions
+
+A value can be a function. It is called once for each occurrence of its key, in reading order (page by page, top to bottom, then left to right), and returns what to write there.
+
+```ts
+const template = await PdfTemplate.load(bytes, { patterns: { total: /(?<=Page \d+ of )XX/ } });
+
+const { pdf } = await template.fill({
+  'Client Name': 'ACME Ltd',
+  total: ({ page }) => sectionLength(page),   // "Page 2 of 3", "Page 1 of 4", ...
+});
+```
+
+The function receives one object:
+
+```ts
+{
+  key: 'total',        // the pattern name or placeholder key
+  text: 'XX',          // the text of this occurrence, as in searchText()
+  captures: [],        // the capture groups of the pattern, in order
+  groups: {},          // its named capture groups
+  index: 0,            // position among the occurrences of this key, in reading order
+  count: 8,            // how many occurrences the key has
+  page: 0, x: 313.8, y: 40, fontName: 'Helvetica', fontSize: 10,
+}
+```
+
+What it returns decides what happens to that occurrence:
+
+| Returns | Result |
+|---|---|
+| A string or a number | It is written in place of the occurrence. |
+| `null` or `undefined` | The occurrence has no value. `onMissing` applies to it alone, and when it is kept its key is in `report.missingValues`. |
+| The `text` it was given | The occurrence is left exactly as it is. Nothing is written, `onMissing` does not apply, and it is in neither `report.replaced` nor `report.missingValues`. |
+
+Returning `text` is the way to change some occurrences and leave the others, also with `onMissing: 'remove'` or `'throw'`:
+
+```ts
+await template.fill({ date: ({ text }) => (text.endsWith('/2025') ? '01/01/2026' : text) });
+```
+
+Only a function can leave an occurrence untouched. A plain value that equals the text is written again, which can move the text slightly, because the kerning of the original is not applied to new text.
+
+`text` is what the PDF reads as, and not all of it can be written back. Where a delimited placeholder spans lines, its `text` has a line break, and a value is written on one line: a value with a line break is rejected with `MISSING_GLYPHS`. To build a value from `text`, replace the line break first:
+
+```ts
+await template.fill({}, { replace: ({ text }) => text.replace(/\s+/g, ' ').toUpperCase() });
+```
+
+A function can be `async`. Each call is awaited before the next one is made. An error thrown by a function rejects `fill` with that same error. A result of any other type, such as an object, rejects with `INVALID_OPTIONS`.
+
+Capture groups make it possible to rewrite a whole match from its parts:
+
+```ts
+const template = await PdfTemplate.load(bytes, { patterns: { footer: /Page (\d+) of XX/ } });
+
+await template.fill({ footer: ({ captures: [n], page }) => `Page ${n} of ${sectionLength(page)}` });
+```
+
+### A function for every other key
+
+The `replace` option is called for every occurrence whose key has no entry in the values, or an entry that is `null` or `undefined`.
+
+```ts
+await template.fill({ 'Client Name': 'ACME Ltd' }, {
+  replace: ({ key, text }) => lookup(key) ?? text,
+});
+```
+
+To leave one key alone while `replace` is set, give that key a function that returns its `text`.
+
 ## Finding text
 
 `template.find()` locates text without making it a placeholder. It takes a regular expression or a string and follows the rules of a pattern.
@@ -144,6 +215,13 @@ Patterns run on text taken from the PDF. Where users upload the templates, a pat
 const starts = template.find(/Section \d+/)
   .filter((found) => found.fontSize >= 20)   // the headings, not "See Section 3" in the body
   .map((found) => found.page);               // [0, 3, 4]
+
+const pageCount = template.searchText().length;
+const sectionLength = (page: number) => {
+  const start = Math.max(...starts.filter((first) => first <= page));
+  const end = Math.min(pageCount, ...starts.filter((first) => first > page));
+  return end - start;
+};
 ```
 
 Each result has `text`, `captures`, `groups`, `page`, `x`, `y`, `fontName` and `fontSize`, and the results are in reading order. A match that spans lines is left out. `find()` adds no warnings and changes nothing on the template, and it still works after the template has been filled.
@@ -191,8 +269,9 @@ Most templates made in Canva or Google Docs use fonts from [Google Fonts](https:
 | `align` | `'auto' \| 'start' \| 'center' \| 'end'`, or a map by placeholder key | `'auto'` | How the line is laid out when the value is longer or shorter than the placeholder. `auto` detects it from the text box or the page. |
 | `maxWidthRatio` | `number` | `0.9` | Share of the page width a line may take before the value is scaled down to fit. |
 | `onMissing` | `'keep' \| 'remove' \| 'throw'` | `'keep'` | What to do with placeholders that have no value. |
+| `replace` | `(match) => string \| number \| null \| undefined` | none | Called for every occurrence whose key has no value. See [Replacement functions](#replacement-functions). |
 
-`values` maps placeholder keys and pattern names to strings or numbers. `null` and `undefined` count as missing.
+`values` maps placeholder keys and pattern names to strings, numbers or functions. `null` and `undefined` count as missing.
 
 `fillPdf(input, values, options?)` takes the options of both methods and does load and fill in one call.
 
@@ -202,13 +281,15 @@ Most templates made in Canva or Google Docs use fonts from [Google Fonts](https:
 {
   pdf: Uint8Array,
   report: {
-    replaced: [{ key, page, font: 'original' | 'custom' | 'standard', alignment, scale }],
+    replaced: [{ key, text, index, page, font: 'original' | 'custom' | 'standard', alignment, scale }],
     missingValues: string[],
     unusedValues: string[],
     warnings: [{ code, message, page?, key? }],
   }
 }
 ```
+
+`replaced` has one entry for each occurrence that was written, in reading order. `text` is what was replaced and `index` is its position among the occurrences of its key. `missingValues` lists the keys with an occurrence that had no value and was kept, and `unusedValues` the keys given that match nothing in the template.
 
 ## Errors
 
@@ -220,7 +301,7 @@ Every error thrown by the library is a `PdfPlaceholdersError` with a `code` and 
 | `ENCRYPTED_PDF` | The PDF is password protected. |
 | `INVALID_FONT` | A font given in `fonts` or `fallbackFont` is not a readable TTF or OTF file. |
 | `MISSING_GLYPHS` | No available font can write a value (for example, Chinese text with only Helvetica available). |
-| `MISSING_VALUE` | `onMissing: 'throw'` and a placeholder has no value. |
+| `MISSING_VALUE` | `onMissing: 'throw'` and a placeholder has no value. The message names each one, with its page. |
 | `INVALID_OPTIONS` | An option has an invalid value. |
 
 ```ts
@@ -268,13 +349,17 @@ For horizontal text, time grows linearly with the number of placeholders: a page
 ## Limitations
 
 - Values are not wrapped onto new lines; they are scaled down to fit instead. A delimited placeholder that spans lines gets its value on its first line, and the text after it closes up. A pattern match must sit on a single line.
-- Text that the library writes for a text box (form XObject) is drawn by the page, after the box. It is not clipped by the box, and it is drawn over anything the box draws later. That applies to the value and to text that moved with it. Where a box is drawn more than once and its copies are laid out differently, it also applies to text that one copy keeps and another moves.
+- Text that the library writes for a text box (form XObject) is drawn by the page, after the box. It is not clipped by the box, and it is drawn over anything the box draws later. That applies to the value and to text that moved with it. Where a box is drawn more than once and its copies are filled differently, it also applies to text that one filled copy keeps and another changes. A copy in which nothing is filled is drawn exactly as it was.
 - On a line with fewer than five letters, letter spacing cannot be told from gaps between words, so a short letter-spaced line can read as single letters in `searchText()`.
 - Kerning pairs are not applied to the new text.
 - Right alignment is detected only inside text boxes (form XObjects). Elsewhere, use `align: { key: 'end' }`.
 - Text converted to outlines (shapes) cannot be found. `template.warnings` reports pages without selectable text.
 - Password protected PDFs are rejected.
 - Node.js only for now.
+
+## Upgrading from 0.3
+
+Existing calls keep working. Two lists changed order: `template.placeholders()` and `report.replaced` are now in reading order (page by page, top to bottom, then left to right) instead of the order in which the PDF draws the text.
 
 ## Upgrading from 0.2
 

@@ -2,17 +2,27 @@
 
 ## 0.4.0
 
+### Changed
+
+- `template.placeholders()` and `report.replaced` are in reading order: page by page, top to bottom, then left to right. Before, they followed the order in which the PDF draws the text, and `report.replaced` listed lines that were merged last.
+
 ### Added
 
 - Regular expressions: the `patterns` load option finds text that has no delimiters, by name, such as `{ total: /(?<=Page \d+ of )XX/ }`. A string is matched literally. Every match is filled, aligned and reported like a delimited placeholder. `delimiters: false` looks for patterns only.
+- Replacement functions: a value can be a function that is called for each occurrence, in reading order, with its `text`, `captures`, `groups`, `index`, `count`, page, position and font. It returns the text to write, `null` to mark the occurrence as missing, or the `text` it was given to leave the occurrence untouched. It can be `async`.
+- The `replace` fill option, a function for every occurrence whose key has no value.
 - `template.find(pattern)` locates text without making it a placeholder, for example the headings that tell the sections of a report apart.
 - `template.searchText()` returns the text of each page as the patterns see it, with a space where a reader sees a gap between words and a line break where a line ends.
+- Entries of `report.replaced` have `text`, the text that was replaced, and `index`, its position among the occurrences of its key.
 - Warning codes `MATCH_SPANS_LINES`, `UNSUPPORTED_MATCH` and `OVERLAPPING_MATCH` for matches that were left out, and an optional `key` on warnings.
-- Exported type `FoundText`.
+- Exported types `FoundText`, `PlaceholderMatch`, `PlaceholderValue` and `Replacer`.
+- The `MISSING_VALUE` error names each placeholder without a value, with its key and page.
+- The `MISSING_GLYPHS` error says so when a value cannot be written because it has a line break.
+- A text box drawn more than once (a form XObject) can be filled in one copy and left alone in another, where a pattern matches in only one of them or a function leaves one untouched. A copy in which nothing is filled is drawn exactly as it was.
 
 ### Performance
 
-- `load` builds the text that patterns search for every template, so it takes longer: a page with 4000 placeholders loads in about 48 ms instead of 36 ms. Filling it takes as long as before.
+- `load` builds the text that patterns search and puts the occurrences in reading order, for every template, so it takes longer: a page with 4000 placeholders loads in about 60 ms instead of 36 ms. Filling it takes as long as before.
 - Patterns are searched again on every fill after the first one, because each fill reads the PDF again.
 
 ## 0.3.1
