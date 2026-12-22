@@ -29,6 +29,7 @@ import {
   type ResourceCategory,
   type TextRun,
   emitRun,
+  kernFor,
   rebuildShowOperation,
   runFromGlyphs,
   shiftedDeviceMatrix,
@@ -171,6 +172,15 @@ function lineAlignment(line: TextLine<Piece>, page: PDFPage, requested: Alignmen
   const inPage = alignmentWithin(startX, endX, box.x, box.x + box.width, box.width * 0.03);
   return inPage === 'center' ? 'center' : 'start';
 }
+
+function streamPosition(glyph: PlacedGlyph): number {
+  return glyph.elementIndex * 0x4000000 + glyph.byteStart;
+}
+
+const KERN_TOLERANCE = 1e-3;
+
+// After these operators the position of text no longer depends on the text shown before.
+const SETS_TEXT_POSITION = new Set(['Td', 'TD', 'Tm', 'T*', "'", '"', 'BT', 'ET']);
 
 function frameLength(frame: Matrix, glyph: PlacedGlyph, length: number): number {
   const inverse = invert(frame);
@@ -544,6 +554,7 @@ export class TemplateDocument {
 
     const report: FillReport = { replaced: [], missingValues: [], unusedValues: [], warnings: [] };
     const usedKeys = new Set<string>();
+    const requested = new Set<PlacedGlyph>();
     const edits = new Map<ContentScope, ScopeEdits>();
     const editsFor = (scope: ContentScope): ScopeEdits => {
       let entry = edits.get(scope);
@@ -585,15 +596,9 @@ export class TemplateDocument {
         const scale = this.fitScale(line, replacements, alignment, model.page, options);
         const layout = this.layoutLine(line, replacements, alignment, scale, root);
 
-        const rootEdits = editsFor(root);
-        for (const run of layout.runs) {
-          const rename = (category: ResourceCategory, name: string) => (category === 'Pattern'
-            ? this.importPattern(name, run.scope, root, run.invocationCtm)
-            : this.importResource(category, name, category === 'Font' ? run.fontScope : run.scope, root));
-          const block = emitRun(run, root.ctmAt.get(run.insertAfter) ?? IDENTITY, rename);
-          rootEdits.insertions.set(run.insertAfter, [...(rootEdits.insertions.get(run.insertAfter) ?? []), ...block]);
-        }
+        for (const run of layout.runs) this.insertRun(run, root, editsFor(root));
         for (const glyph of layout.glyphs) {
+          requested.add(glyph);
           const { removals } = editsFor(glyph.scope);
           const existing = removals.get(glyph.opIndex) ?? [];
           const duplicate = existing.some((item) => item.elementIndex === glyph.elementIndex && item.byteStart === glyph.byteStart);
@@ -606,11 +611,13 @@ export class TemplateDocument {
       }
     }
 
+    this.restoreSharedText(edits, editsFor, requested);
+
     for (const [scope, scopeEdits] of edits) {
-      if (scope.invocations > 1 && !report.warnings.some((warning) => warning.code === 'REPEATED_TEXT_BLOCK')) {
+      if (scope.invocations > 1 && scopeEdits.removals.size > 0 && !report.warnings.some((warning) => warning.code === 'REPEATED_TEXT_BLOCK')) {
         report.warnings.push({
           code: 'REPEATED_TEXT_BLOCK',
-          message: 'A text block of the template is drawn more than once, so every copy of it receives the same value.',
+          message: 'A text block that was filled is drawn more than once, for example on several pages. Each copy was filled on its own.',
         });
       }
       const rewritten: Operation[] = [];
@@ -625,6 +632,115 @@ export class TemplateDocument {
     report.unusedValues = [...normalizedValues.keys()].filter((key) => !usedKeys.has(key));
     const pdf = await this.document.save({ useObjectStreams: true });
     return { pdf, report };
+  }
+
+  private insertRun(run: TextRun, root: ContentScope, rootEdits: ScopeEdits): void {
+    const rename = (category: ResourceCategory, name: string) => (category === 'Pattern'
+      ? this.importPattern(name, run.scope, root, run.invocationCtm)
+      : this.importResource(category, name, category === 'Font' ? run.fontScope : run.scope, root));
+    const block = emitRun(run, root.ctmAt.get(run.insertAfter) ?? IDENTITY, rename);
+    rootEdits.insertions.set(run.insertAfter, [...(rootEdits.insertions.get(run.insertAfter) ?? []), ...block]);
+  }
+
+  // Every drawing of a form XObject shares one content stream, so a glyph taken out for one copy
+  // is gone from all of them. The page writes it back for each copy that did not ask for the change.
+  private restoreSharedText(
+    edits: Map<ContentScope, ScopeEdits>,
+    editsFor: (scope: ContentScope) => ScopeEdits,
+    requested: Set<PlacedGlyph>,
+  ): void {
+    const shared = new Map<ContentScope, Map<number, Map<number, PlacedGlyph[]>>>();
+    for (const [scope, scopeEdits] of edits) {
+      if (scope.invocations > 1 && scopeEdits.removals.size > 0) shared.set(scope, new Map());
+    }
+    if (shared.size === 0) return;
+
+    for (const model of this.pages) {
+      for (const glyph of model.text.glyphs) {
+        const byOperation = shared.get(glyph.scope);
+        if (!byOperation) continue;
+        let copies = byOperation.get(glyph.opIndex);
+        if (!copies) {
+          copies = new Map();
+          byOperation.set(glyph.opIndex, copies);
+        }
+        const position = streamPosition(glyph);
+        const list = copies.get(position);
+        if (list) list.push(glyph);
+        else copies.set(position, [glyph]);
+      }
+    }
+
+    const removedAt = new Map<ContentScope, Map<number, Set<number>>>();
+    for (const [scope, byOperation] of shared) {
+      const { removals } = editsFor(scope);
+      const removed = new Map<number, Set<number>>();
+      removedAt.set(scope, removed);
+      for (const [opIndex, glyphs] of removals) removed.set(opIndex, new Set(glyphs.map(streamPosition)));
+      const remove = (opIndex: number, after: number) => {
+        const positions = removed.get(opIndex) ?? new Set<number>();
+        const list = removals.get(opIndex) ?? [];
+        for (const [position, copies] of byOperation.get(opIndex) ?? []) {
+          if (position <= after || positions.has(position)) continue;
+          positions.add(position);
+          list.push(copies[0]);
+        }
+        if (list.length > 0) {
+          removed.set(opIndex, positions);
+          removals.set(opIndex, list);
+        }
+      };
+
+      // The stream makes up for a removed glyph with one adjustment. Where the copies need different
+      // ones, because they inherit different spacing, the text after the glyph is taken out as well
+      // and written back for every copy at its own position.
+      for (const opIndex of [...removals.keys()].sort((first, second) => first - second)) {
+        const copiesAt = byOperation.get(opIndex);
+        let firstMismatch = Infinity;
+        for (const position of removed.get(opIndex) ?? []) {
+          // Compared by the adjustment that would be written, not by the advance: horizontal
+          // scaling can make the advances of two copies equal where their spacing differs.
+          let lowest = Infinity;
+          let highest = -Infinity;
+          for (const glyph of copiesAt?.get(position) ?? []) {
+            const kern = kernFor(glyph.advance, glyph.state);
+            lowest = Math.min(lowest, kern);
+            highest = Math.max(highest, kern);
+          }
+          if (highest - lowest > KERN_TOLERANCE) firstMismatch = Math.min(firstMismatch, position);
+        }
+        if (firstMismatch === Infinity) continue;
+        remove(opIndex, firstMismatch);
+        for (let next = opIndex + 1; next < scope.operations.length; next += 1) {
+          const { operator } = scope.operations[next];
+          if (SETS_TEXT_POSITION.has(operator)) break;
+          if (operator === 'Tj' || operator === 'TJ') remove(next, -1);
+        }
+      }
+    }
+
+    for (const model of this.pages) {
+      const root = model.text.scopes[0];
+      let group: PlacedGlyph[] = [];
+      const flush = () => {
+        if (group.length > 0) this.insertRun(runFromGlyphs(group, deviceMatrix(group[0]), 0), root, editsFor(root));
+        group = [];
+      };
+      for (const glyph of model.text.glyphs) {
+        const removed = removedAt.get(glyph.scope);
+        if (!removed || requested.has(glyph)) continue;
+        if (!removed.get(glyph.opIndex)?.has(streamPosition(glyph))) continue;
+        const previous = group[group.length - 1];
+        const continues = previous
+          && previous.sequence + 1 === glyph.sequence
+          && previous.invocation === glyph.invocation
+          && previous.opIndex === glyph.opIndex
+          && previous.state === glyph.state;
+        if (!continues) flush();
+        group.push(glyph);
+      }
+      flush();
+    }
   }
 
   private fitScale(line: TextLine<Piece>, replacements: Replacement[], alignment: ResolvedAlignment, page: PDFPage, options: FillOptions): number {
