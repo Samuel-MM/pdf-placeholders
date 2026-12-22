@@ -3,10 +3,7 @@ import path from 'node:path';
 
 import { PDFDocument, PDFName, type PDFRef, StandardFonts, rgb } from '@pdfme/pdf-lib';
 
-import { TemplateDocument } from '../src/document.js';
-import { PdfTemplate } from '../src/index.js';
-import { applyToPoint } from '../src/matrix.js';
-import { DEFAULT_DELIMITERS, deviceMatrix } from '../src/search.js';
+import { type FoundText, PdfTemplate } from '../src/index.js';
 
 export const fixturesDir = path.resolve(import.meta.dirname, 'fixtures');
 const privateFixturesDir = path.join(fixturesDir, 'private');
@@ -135,9 +132,19 @@ export interface RawPdfOptions {
   size?: [number, number];
   /** Standard fonts by resource name. `F1` is Helvetica unless it is given. */
   fonts?: Record<string, StandardFonts>;
+  /** Resource name of a font whose character code 1 reads as the emoji U+1F600. */
+  emojiFont?: string;
   /** Form XObjects by resource name, available to every page and to the forms listed after them. */
   forms?: Record<string, RawForm>;
 }
+
+const EMOJI_CMAP = [
+  '/CIDInit /ProcSet findresource begin 12 dict begin begincmap',
+  '/CMapName /Emoji def /CMapType 2 def',
+  '1 begincodespacerange <00> <FF> endcodespacerange',
+  '1 beginbfchar <01> <D83DDE00> endbfchar',
+  'endcmap CMapName currentdict /CMap defineresource pop end end',
+].join('\n');
 
 /** Builds a PDF from hand-written content streams, one per page, to control exactly how text is drawn. */
 export async function rawPdf(pages: string | string[], options: RawPdfOptions = {}): Promise<Uint8Array> {
@@ -146,6 +153,15 @@ export async function rawPdf(pages: string | string[], options: RawPdfOptions = 
   const fonts: Record<string, PDFRef> = {};
   for (const [name, standard] of Object.entries({ F1: StandardFonts.Helvetica, ...options.fonts })) {
     fonts[name] = (await document.embedFont(standard)).ref;
+  }
+  if (options.emojiFont) {
+    fonts[options.emojiFont] = context.register(context.obj({
+      Type: 'Font',
+      Subtype: 'Type1',
+      BaseFont: 'Helvetica',
+      Encoding: { Type: 'Encoding', BaseEncoding: 'WinAnsiEncoding', Differences: [1, 'bullet'] },
+      ToUnicode: context.register(context.stream(EMOJI_CMAP)),
+    }));
   }
   const forms: Record<string, PDFRef> = {};
   for (const [name, form] of Object.entries(options.forms ?? {})) {
@@ -167,36 +183,13 @@ export async function rawPdf(pages: string | string[], options: RawPdfOptions = 
   return document.save();
 }
 
-export interface LocatedText {
-  page: number;
-  x: number;
-  y: number;
-}
-
-/**
- * Where a piece of text starts in a PDF, whatever spacing it has, in reading order. Fails unless it
- * is there exactly `count` times. The public API gives no position for text that is not a
- * placeholder, so this reads the glyphs that the library found.
- */
-export async function locate(pdf: Uint8Array, text: string, count = 1): Promise<LocatedText[]> {
-  const document = await TemplateDocument.open(pdf, DEFAULT_DELIMITERS);
-  const wanted = compact(text);
-  const found: LocatedText[] = [];
-  document['pages'].forEach(({ text: { glyphs } }, page) => {
-    const owners: number[] = [];
-    let all = '';
-    glyphs.forEach((glyph, index) => {
-      const chars = compact(glyph.unicode);
-      all += chars;
-      for (let unit = 0; unit < chars.length; unit += 1) owners.push(index);
-    });
-    for (let at = all.indexOf(wanted); at >= 0; at = all.indexOf(wanted, at + 1)) {
-      const [x, y] = applyToPoint(deviceMatrix(glyphs[owners[at]]), 0, 0);
-      found.push({ page, x, y });
-    }
-  });
-  if (found.length !== count) throw new Error(`Expected ${count} of "${text}" but found ${found.length}.`);
-  return found.sort((first, second) => first.page - second.page || second.y - first.y || first.x - second.x);
+/** Where a piece of text is in a PDF, found with `PdfTemplate.find`. Fails unless it is there exactly `count` times. */
+export async function locate(pdf: Uint8Array, pattern: RegExp | string, count = 1): Promise<FoundText[]> {
+  const found = (await PdfTemplate.load(pdf)).find(pattern);
+  if (found.length !== count) {
+    throw new Error(`Expected ${count} of ${String(pattern)} but found ${found.length}: ${JSON.stringify(found.map((item) => item.text))}`);
+  }
+  return found;
 }
 
 /** The text of every page, without spacing. */

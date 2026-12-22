@@ -6,6 +6,7 @@ export type {
   FillReport,
   FillResult,
   FontSource,
+  FoundText,
   LoadOptions,
   MissingValueBehavior,
   PdfInput,
