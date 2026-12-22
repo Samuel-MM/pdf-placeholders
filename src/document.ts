@@ -41,6 +41,7 @@ import {
   deviceMatrix,
   findPlaceholders,
   groupMatchesIntoLines,
+  splitMatchByLine,
 } from './search.js';
 import type {
   Alignment,
@@ -63,8 +64,13 @@ interface PageModel {
   matches: PlaceholderMatch[];
 }
 
+interface Piece extends PlaceholderMatch {
+  value: string;
+  first: boolean;
+}
+
 interface Replacement {
-  match: PlaceholderMatch;
+  match: Piece;
   value: string;
   fontResource: string;
   bytes: Uint8Array;
@@ -135,7 +141,7 @@ function alignmentWithin(startX: number, endX: number, left: number, right: numb
   return null;
 }
 
-function requestedAlignment(line: TextLine, option: FillOptions['align']): Alignment {
+function requestedAlignment(line: TextLine<Piece>, option: FillOptions['align']): Alignment {
   if (option === undefined) return 'auto';
   if (typeof option === 'string') return option;
   for (const match of line.matches) {
@@ -145,7 +151,7 @@ function requestedAlignment(line: TextLine, option: FillOptions['align']): Align
   return 'auto';
 }
 
-function lineAlignment(line: TextLine, page: PDFPage, requested: Alignment): ResolvedAlignment {
+function lineAlignment(line: TextLine<Piece>, page: PDFPage, requested: Alignment): ResolvedAlignment {
   if (requested !== 'auto') return requested;
   const axisAligned = Math.abs(line.frame[1]) < 1e-6 && Math.abs(line.frame[2]) < 1e-6;
   if (!axisAligned) return 'start';
@@ -430,7 +436,8 @@ export class TemplateDocument {
     return candidate;
   }
 
-  private async prepareReplacement(match: PlaceholderMatch, value: string, options: FillOptions, root: ContentScope): Promise<Replacement> {
+  private async prepareReplacement(match: Piece, options: FillOptions, root: ContentScope): Promise<Replacement> {
+    const { value } = match;
     const anchor = match.glyphs[0];
     const state = anchor.state;
     const original = state.font;
@@ -556,12 +563,24 @@ export class TemplateDocument {
 
       const root = model.text.scopes[0];
       const index = new GlyphIndex(model.text.glyphs);
-      for (const line of groupMatchesIntoLines(matches, index)) {
+      const pieces: Piece[] = [];
+      for (const match of matches) {
+        const value = normalizedValues.get(match.key) ?? '';
+        // A placeholder that spans lines keeps its value on the first one. The others are emptied,
+        // each with its own line, so the text after them closes up.
+        splitMatchByLine(match, index).forEach((glyphs, position) => {
+          pieces.push({ key: match.key, label: match.label, glyphs, value: position === 0 ? value : '', first: position === 0 });
+        });
+      }
+      for (const line of groupMatchesIntoLines(pieces, index)) {
+        if (line.glyphs.length === 0) {
+          throw new PdfPlaceholdersError('INVALID_PDF', `The text of ${line.matches[0].label} is drawn in a way that is not supported, so it could not be replaced.`);
+        }
         const alignment = lineAlignment(line, model.page, requestedAlignment(line, options.align));
         const replacements: Replacement[] = [];
-        for (const match of line.matches) {
-          usedKeys.add(match.key);
-          replacements.push(await this.prepareReplacement(match, normalizedValues.get(match.key) ?? '', options, root));
+        for (const piece of line.matches) {
+          usedKeys.add(piece.key);
+          replacements.push(await this.prepareReplacement(piece, options, root));
         }
         const scale = this.fitScale(line, replacements, alignment, model.page, options);
         const layout = this.layoutLine(line, replacements, alignment, scale, root);
@@ -581,6 +600,7 @@ export class TemplateDocument {
           if (!duplicate) removals.set(glyph.opIndex, [...existing, glyph]);
         }
         for (const replacement of replacements) {
+          if (!replacement.match.first) continue;
           report.replaced.push({ key: replacement.match.key, page: pageIndex, font: replacement.source, alignment, scale });
         }
       }
@@ -607,7 +627,7 @@ export class TemplateDocument {
     return { pdf, report };
   }
 
-  private fitScale(line: TextLine, replacements: Replacement[], alignment: ResolvedAlignment, page: PDFPage, options: FillOptions): number {
+  private fitScale(line: TextLine<Piece>, replacements: Replacement[], alignment: ResolvedAlignment, page: PDFPage, options: FillOptions): number {
     const box = page.getCropBox();
     const ratio = options.maxWidthRatio ?? 0.9;
     const frameUnit = Math.hypot(line.frame[0], line.frame[1]);
@@ -633,7 +653,7 @@ export class TemplateDocument {
     return Math.max(0.3, (maxWidth - fixedWidth) / full);
   }
 
-  private matchWidth(line: TextLine, match: PlaceholderMatch): number {
+  private matchWidth(line: TextLine<Piece>, match: PlaceholderMatch): number {
     const members = new Set(match.glyphs);
     const positions = line.glyphs.filter((item) => members.has(item.glyph));
     if (positions.length === 0) return 0;
@@ -641,7 +661,7 @@ export class TemplateDocument {
   }
 
   private layoutLine(
-    line: TextLine,
+    line: TextLine<Piece>,
     replacements: Replacement[],
     alignment: ResolvedAlignment,
     scale: number,

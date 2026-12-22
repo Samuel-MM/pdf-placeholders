@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+### Fixes
+
+- A placeholder that spans two lines, or a wide gap on one line, no longer leaves a gap where its second part was. The value goes on the first line and the text after the placeholder closes up.
+
 ## 0.3.0
 
 ### Breaking changes

@@ -197,7 +197,7 @@ For horizontal text, time grows linearly with the number of placeholders: a page
 
 ## Limitations
 
-- A placeholder must sit on a single line. Values are not wrapped onto new lines; they are scaled down to fit instead.
+- Values are not wrapped onto new lines; they are scaled down to fit instead. A placeholder that spans lines gets its value on its first line, and the text after it closes up.
 - Kerning pairs are not applied to the new text.
 - Right alignment is detected only inside text boxes (form XObjects). Elsewhere, use `align: { key: 'end' }`.
 - Text converted to outlines (shapes) cannot be found. `template.warnings` reports pages without selectable text.
