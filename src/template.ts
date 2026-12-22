@@ -1,4 +1,4 @@
-import { type SearchConfig, TemplateDocument } from './document.js';
+import { type FillPlan, MISSING, type Resolution, type SearchConfig, TemplateDocument, UNTOUCHED, assertNoMissingValues } from './document.js';
 import { PdfPlaceholdersError } from './errors.js';
 import { DEFAULT_DELIMITERS, type Delimiters, type SearchPattern, literalRegex, normalizeKey, searchRegex } from './search.js';
 import type {
@@ -10,6 +10,7 @@ import type {
   PdfWarning,
   PlaceholderInfo,
   PlaceholderValues,
+  Replacer,
 } from './types.js';
 
 function copyInput(input: PdfInput): Uint8Array {
@@ -88,6 +89,9 @@ function validateFillOptions(options: FillOptions): void {
   if (options.onMissing !== undefined && !behaviors.includes(options.onMissing)) {
     throw new PdfPlaceholdersError('INVALID_OPTIONS', 'The missing value behavior must be "keep", "remove" or "throw".');
   }
+  if (options.replace !== undefined && typeof options.replace !== 'function') {
+    throw new PdfPlaceholdersError('INVALID_OPTIONS', 'The replace option must be a function that returns the value for an occurrence.');
+  }
 }
 
 function asLibraryError(error: unknown): PdfPlaceholdersError {
@@ -143,9 +147,9 @@ export class PdfTemplate {
   }
 
   /**
-   * Lists every occurrence of the placeholders and patterns of the template, in reading order within
-   * each page. Useful to validate an uploaded template or to find the font names expected by
-   * {@link FillOptions.fonts}.
+   * Lists every occurrence of the placeholders and patterns of the template, in reading order: page
+   * by page, top to bottom, then left to right. Useful to validate an uploaded template or to find
+   * the font names expected by {@link FillOptions.fonts}.
    */
   placeholders(): PlaceholderInfo[] {
     return this.inspection.placeholders();
@@ -211,10 +215,11 @@ export class PdfTemplate {
   /**
    * Writes the values into a new copy of the template. The template itself is not changed.
    *
-   * @param values - Values by placeholder key or pattern name. Keys are matched without delimiters and ignoring spaces.
-   * @param options - Fonts, alignment and how to handle missing values.
+   * @param values - Values or functions by placeholder key or pattern name. Keys are matched without delimiters and ignoring spaces.
+   * @param options - Fonts, alignment, how to handle missing values and a function for keys without an entry.
    * @returns The filled PDF and a report of what was replaced, missing or unused.
    * @throws {@link PdfPlaceholdersError} with code `MISSING_GLYPHS`, `MISSING_VALUE`, `INVALID_OPTIONS` or `INVALID_PDF`.
+   * An error thrown by a function given in the values or in `replace` is passed on as it is.
    */
   async fill(values: PlaceholderValues, options: FillOptions = {}): Promise<FillResult> {
     if (values === null || typeof values !== 'object') {
@@ -222,19 +227,54 @@ export class PdfTemplate {
     }
     validateFillOptions(options);
     const { delimiters } = this.search;
-    const normalized = new Map<string, string>();
+    // A function must not go through String(), or its source code would be written into the PDF.
+    const entries = new Map<string, string | Replacer>();
     for (const [key, value] of Object.entries(values)) {
       if (value === undefined || value === null) continue;
-      normalized.set(normalizeKey(key, delimiters), String(value));
+      entries.set(normalizeKey(key, delimiters), typeof value === 'function' ? value : String(value));
     }
     const align = options.align !== undefined && typeof options.align === 'object'
       ? Object.fromEntries(Object.entries(options.align).map(([key, value]) => [normalizeKey(key, delimiters), value]))
       : options.align;
+
+    // The functions are called here, outside guarded(), so that what they throw reaches the caller
+    // unchanged. They are called one at a time, in reading order, so that numbering and other side
+    // effects are the same on every run. The result belongs to this call alone.
+    const occurrences = this.inspection.occurrences();
+    const plan: FillPlan = { resolutions: new Array<Resolution>(occurrences.length), occurrences: new Array(occurrences.length), givenKeys: [...entries.keys()] };
+    for (const occurrence of occurrences) {
+      const { id, match } = occurrence;
+      plan.occurrences[id] = occurrence;
+      const entry = entries.get(match.key);
+      if (typeof entry === 'string') {
+        plan.resolutions[id] = entry;
+        continue;
+      }
+      const replacer = entry ?? options.replace;
+      if (!replacer) {
+        plan.resolutions[id] = MISSING;
+        continue;
+      }
+      const result = await replacer({ ...match, captures: [...match.captures], groups: { ...match.groups } });
+      if (result === null || result === undefined) {
+        plan.resolutions[id] = MISSING;
+      } else if (typeof result === 'string' || typeof result === 'number') {
+        // Writing the same text again is not a no-op: it loses the kerning of the original.
+        const text = String(result);
+        plan.resolutions[id] = text === match.text ? UNTOUCHED : text;
+      } else {
+        throw new PdfPlaceholdersError('INVALID_OPTIONS', `The function for "${match.key}" must return text, a number, null or undefined, but it returned ${Array.isArray(result) ? 'an array' : `a value of type ${typeof result}`}.`);
+      }
+    }
+
+    // Checked before a document is claimed: the one read at load can only be filled once.
+    if (options.onMissing === 'throw') assertNoMissingValues(plan);
+
     return guarded(async () => {
       const document = this.inspection.claim()
         ? this.inspection
         : await TemplateDocument.open(this.bytes, this.search, false);
-      const result = await document.fill(normalized, { ...options, align });
+      const result = await document.fill(plan, { ...options, align });
       result.report.warnings.unshift(...this.inspection.warnings());
       return result;
     });
@@ -246,7 +286,7 @@ export class PdfTemplate {
  * load it once with {@link PdfTemplate.load} instead.
  *
  * @param input - The bytes of the PDF: a `Uint8Array`, a Node.js `Buffer` or an `ArrayBuffer`.
- * @param values - Values by placeholder key or pattern name, such as `{ 'Student Name': 'Maria Souza' }`.
+ * @param values - Values or functions by placeholder key or pattern name, such as `{ 'Student Name': 'Maria Souza' }`.
  * @param options - Options of both {@link PdfTemplate.load} and {@link PdfTemplate.fill}.
  * @returns The filled PDF and a report of what was replaced, missing or unused.
  * @throws {@link PdfPlaceholdersError} for invalid input, missing glyphs or missing values.

@@ -13,7 +13,10 @@ export type {
   PdfWarning,
   PdfWarningCode,
   PlaceholderInfo,
+  PlaceholderMatch,
+  PlaceholderValue,
   PlaceholderValues,
   ReplacedPlaceholder,
+  Replacer,
   ResolvedAlignment,
 } from './types.js';

@@ -252,7 +252,7 @@ describe('text that runs backwards', () => {
 
     // A match that was kept made every fill of the template fail, whatever its value.
     const { pdf, report } = await template.fill({ n: '1' });
-    expect(report.replaced.map((item) => item.key)).toEqual(['n']);
+    expect(report.replaced.map((item) => item.text)).toEqual(['77']);
     await locate(pdf, 'Invoice 1');
     await locate(pdf, 'Total 123 units', 0);
     expect((await PdfTemplate.load(pdf)).searchText()[0]).toContain('Total 123 units');
