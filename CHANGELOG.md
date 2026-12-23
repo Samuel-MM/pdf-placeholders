@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+### Changed
+
+- The message of the `REPEATED_TEXT_BLOCK` warning changed, because each copy of a text block is now filled on its own.
+
+### Fixes
+
+- A placeholder that spans two lines, or a wide gap on one line, no longer leaves a gap where its second part was. The value goes on the first line and the text after the placeholder closes up.
+- A text box drawn more than once (a form XObject, as exported by Canva) no longer loses text when its copies are laid out differently, for example when one copy is centred on its page and another is not. Each copy is filled on its own.
+- Text that follows a placeholder in a text box no longer shifts on a page that draws the box with other character or word spacing than another page.
+
 ## 0.3.0
 
 ### Breaking changes

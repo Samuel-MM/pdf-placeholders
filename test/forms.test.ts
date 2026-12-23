@@ -14,7 +14,8 @@ import { describe, expect, it } from 'vitest';
 
 import { decodeStream } from '../src/fonts.js';
 import { PdfTemplate, fillPdf } from '../src/index.js';
-import { compact } from './helpers.js';
+import { compact, locate, rawPdf, widthOf } from './helpers.js';
+import { inkIn, pixelsIn, renderPage } from './render.js';
 
 interface FormOptions {
   content: string;
@@ -171,6 +172,103 @@ describe('text inside form XObjects', () => {
     const output = await PDFDocument.load(pdf);
     const [name] = patternNamesUsed(output.getPage(0));
     expect(patternMatrix(output, output.getPage(0), name)).toEqual([2, 0, 0, 2, 100, 200]);
+  });
+});
+
+describe('a text box that is drawn more than once', () => {
+  // The text is neither at an edge of its box nor centred in it, so each copy is aligned by where
+  // it sits on the page: the first is centred on the page, the second is not.
+  const box = { content: 'BT /F1 20 Tf 37 20 Td (Hi [name] end) Tj ET', bbox: [0, 0, 300, 60] as [number, number, number, number] };
+  const twice = 'q 1 0 0 1 208 200 cm /X Do Q q 1 0 0 1 20 100 cm /X Do Q';
+
+  it.each([
+    ['directly', () => rawPdf(twice, { forms: { X: box } })],
+    ['nested in another box', () => rawPdf(twice.replaceAll('/X', '/Outer'), {
+      forms: { X: box, Outer: { content: '/X Do', bbox: [0, 0, 300, 60], uses: ['X'] } },
+    })],
+  ])('keeps the text of a copy that is laid out differently, %s', async (_, build) => {
+    const template = await build();
+    const { pdf, report } = await fillPdf(template, { name: 'Bruno Carvalho' });
+
+    expect(report.replaced.map((item) => item.alignment)).toEqual(['center', 'start']);
+    expect((await PdfTemplate.load(pdf)).pageTexts()).toEqual(['Hi Bruno Carvalho end\nHi Bruno Carvalho end']);
+    // The centred copy moves "Hi " out of the shared stream. The other copy did not ask for that.
+    const [, before] = await locate(template, 'Hi', 2);
+    const [, after] = await locate(pdf, 'Hi', 2);
+    expect(after.x).toBeCloseTo(before.x, 6);
+    expect(after.y).toBeCloseTo(before.y, 6);
+
+    // Text extraction cannot see whether the text is drawn the same way, so compare the pixels.
+    const region = [before.x - 3, before.y - 6, before.x + await widthOf('Hi', 20) + 2, before.y + 18] as const;
+    const original = pixelsIn(await renderPage(template), ...region);
+    expect(inkIn(original)).toBeGreaterThan(50);
+    expect(pixelsIn(await renderPage(pdf), ...region)).toEqual(original);
+  });
+
+  it('reports that each copy is filled on its own', async () => {
+    const { report } = await fillPdf(await rawPdf(twice, { forms: { X: box } }), { name: 'Ana' });
+    const warnings = report.warnings.filter((warning) => warning.code === 'REPEATED_TEXT_BLOCK');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].message).toMatch(/Each copy was filled on its own/);
+  });
+});
+
+describe('copies of a text box that inherit different spacing', () => {
+  const first = 'q 1 0 0 1 50 100 cm /X Do Q';
+  const boxOf = (content: string) => ({ content: `BT /F1 20 Tf 10 20 Td ${content} ET`, bbox: [0, 0, 400, 60] as [number, number, number, number] });
+
+  describe.each([
+    ['2 Tc', 2, 0],
+    ['3 Tw', 0, 3],
+  ])('with %s on the second page', (spacing, charSpacing, wordSpacing) => {
+    const second = `${spacing} ${first}`;
+
+    it.each([
+      ['([n] end) Tj', { n: 'Ana' }],
+      ['([n]) Tj ( end) Tj', { n: 'Ana' }],
+      ['([a b] end) Tj', { ab: 'Ana' }],
+    ])('puts the text after the value where each page spaces it, for %s', async (content, values) => {
+      const { pdf } = await fillPdf(await rawPdf([first, second], { forms: { X: boxOf(content) } }), values);
+      const ends = await locate(pdf, 'end', 2);
+      const natural = 60 + await widthOf('Ana ', 20);
+      expect(ends[0].x).toBeCloseTo(natural, 2);
+      // Four glyphs come before "end", and one of them is a space.
+      expect(ends[1].x).toBeCloseTo(natural + 4 * charSpacing + wordSpacing, 2);
+    });
+
+    it('leaves text in a far column of the same show operation where it was', async () => {
+      const template = await rawPdf([first, second], { forms: { X: boxOf('[(Name: [n]) -6000 (Date)] TJ') } });
+      const before = await locate(template, 'Date', 2);
+      const { pdf } = await fillPdf(template, { n: 'Ana' });
+      const after = await locate(pdf, 'Date', 2);
+      expect(after.map((item) => item.x)).toEqual(before.map((item) => expect.closeTo(item.x, 6)));
+    });
+  });
+
+  it('compares the copies by the adjustment to write, not by the advance', async () => {
+    // In 20 pt Courier every glyph advances 12 pt. With 3 Tc and 80 Tz it still does: (12 + 3) x 0.8.
+    // The adjustment that makes up for a removed glyph is -600 on one page and -750 on the other.
+    const template = await rawPdf([first, `3 Tc 80 Tz ${first}`], { fonts: { F1: StandardFonts.Courier }, forms: { X: boxOf('([n] end) Tj') } });
+    const before = await locate(template, 'end', 2);
+    expect(before[1].x).toBeCloseTo(before[0].x, 6);
+    const { pdf } = await fillPdf(template, { n: 'Ana' });
+    const after = await locate(pdf, 'end', 2);
+    expect(after.map((item) => item.x)).toEqual(before.map((item) => expect.closeTo(item.x, 6)));
+  });
+
+  it('makes up for each removed glyph with the state of its own copy', async () => {
+    // The copies resolve to start and center, so "Hi " is taken out by one of them only, and the
+    // removed glyphs of the one show operation come from two copies with different scaling.
+    const content = 'BT /F1 20 Tf 37 20 Td [(Hi [name] end) -6000 (Date)] TJ ET';
+    const template = await rawPdf(['q 1 0 0 1 20 100 cm /X Do Q', '80 Tz q 1 0 0 1 200.6 100 cm /X Do Q'], {
+      fonts: { F1: StandardFonts.Courier },
+      forms: { X: { content, bbox: [0, 0, 500, 60] } },
+    });
+    const before = await locate(template, 'Date', 2);
+    const { pdf, report } = await fillPdf(template, { name: 'Bruno Carvalho' });
+    expect(report.replaced.map((item) => item.alignment)).toEqual(['start', 'center']);
+    const after = await locate(pdf, 'Date', 2);
+    expect(after.map((item) => item.x)).toEqual(before.map((item) => expect.closeTo(item.x, 6)));
   });
 });
 
