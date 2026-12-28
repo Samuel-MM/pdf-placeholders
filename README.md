@@ -205,10 +205,6 @@ For horizontal text, time grows linearly with the number of placeholders: a page
 - Password protected PDFs are rejected.
 - Node.js only for now.
 
-## Upgrading from 0.3
-
-Existing calls keep working. The `REPEATED_TEXT_BLOCK` warning has a new message, because each copy of a text block is now filled on its own. See the [changelog](CHANGELOG.md) for the fixes.
-
 ## Upgrading from 0.2
 
 Version 0.3 needs Node.js 20.19 or newer, and on Node 22 it needs 22.12 or newer. It depends on a package that is published as an ES module only, and older Node versions cannot load it with `require()`.
