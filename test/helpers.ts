@@ -1,7 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { PDFDocument, StandardFonts, rgb } from '@pdfme/pdf-lib';
+import { PDFDocument, PDFName, type PDFRef, StandardFonts, rgb } from '@pdfme/pdf-lib';
+
+import { TemplateDocument } from '../src/document.js';
+import { PdfTemplate } from '../src/index.js';
+import { applyToPoint } from '../src/matrix.js';
+import { DEFAULT_DELIMITERS, deviceMatrix } from '../src/search.js';
 
 export const fixturesDir = path.resolve(import.meta.dirname, 'fixtures');
 const privateFixturesDir = path.join(fixturesDir, 'private');
@@ -117,3 +122,97 @@ export const ENCRYPTED_PDF = new TextEncoder().encode([
   'trailer << /Root 1 0 R /Encrypt 3 0 R >>',
   '%%EOF',
 ].join('\n'));
+
+export interface RawForm {
+  content: string;
+  bbox: [number, number, number, number];
+  matrix?: [number, number, number, number, number, number];
+  /** Names of other forms of the same document that this one draws. They must be listed before it. */
+  uses?: string[];
+}
+
+export interface RawPdfOptions {
+  size?: [number, number];
+  /** Standard fonts by resource name. `F1` is Helvetica unless it is given. */
+  fonts?: Record<string, StandardFonts>;
+  /** Form XObjects by resource name, available to every page and to the forms listed after them. */
+  forms?: Record<string, RawForm>;
+}
+
+/** Builds a PDF from hand-written content streams, one per page, to control exactly how text is drawn. */
+export async function rawPdf(pages: string | string[], options: RawPdfOptions = {}): Promise<Uint8Array> {
+  const document = await PDFDocument.create();
+  const { context } = document;
+  const fonts: Record<string, PDFRef> = {};
+  for (const [name, standard] of Object.entries({ F1: StandardFonts.Helvetica, ...options.fonts })) {
+    fonts[name] = (await document.embedFont(standard)).ref;
+  }
+  const forms: Record<string, PDFRef> = {};
+  for (const [name, form] of Object.entries(options.forms ?? {})) {
+    const used = Object.fromEntries((form.uses ?? []).map((other) => [other, forms[other]]));
+    forms[name] = context.register(context.stream(form.content, {
+      Type: 'XObject',
+      Subtype: 'Form',
+      BBox: form.bbox,
+      ...(form.matrix ? { Matrix: form.matrix } : {}),
+      Resources: { Font: fonts, ...(form.uses ? { XObject: used } : {}) },
+    }));
+  }
+  for (const content of Array.isArray(pages) ? pages : [pages]) {
+    const page = document.addPage(options.size ?? [600, 400]);
+    for (const [name, ref] of Object.entries(fonts)) page.node.setFontDictionary(PDFName.of(name), ref);
+    for (const [name, ref] of Object.entries(forms)) page.node.setXObject(PDFName.of(name), ref);
+    page.node.set(PDFName.of('Contents'), context.register(context.stream(content)));
+  }
+  return document.save();
+}
+
+export interface LocatedText {
+  page: number;
+  x: number;
+  y: number;
+}
+
+/**
+ * Where a piece of text starts in a PDF, whatever spacing it has, in reading order. Fails unless it
+ * is there exactly `count` times. The public API gives no position for text that is not a
+ * placeholder, so this reads the glyphs that the library found.
+ */
+export async function locate(pdf: Uint8Array, text: string, count = 1): Promise<LocatedText[]> {
+  const document = await TemplateDocument.open(pdf, DEFAULT_DELIMITERS);
+  const wanted = compact(text);
+  const found: LocatedText[] = [];
+  document['pages'].forEach(({ text: { glyphs } }, page) => {
+    const owners: number[] = [];
+    let all = '';
+    glyphs.forEach((glyph, index) => {
+      const chars = compact(glyph.unicode);
+      all += chars;
+      for (let unit = 0; unit < chars.length; unit += 1) owners.push(index);
+    });
+    for (let at = all.indexOf(wanted); at >= 0; at = all.indexOf(wanted, at + 1)) {
+      const [x, y] = applyToPoint(deviceMatrix(glyphs[owners[at]]), 0, 0);
+      found.push({ page, x, y });
+    }
+  });
+  if (found.length !== count) throw new Error(`Expected ${count} of "${text}" but found ${found.length}.`);
+  return found.sort((first, second) => first.page - second.page || second.y - first.y || first.x - second.x);
+}
+
+/** The text of every page, without spacing. */
+export async function compactTexts(pdf: Uint8Array): Promise<string[]> {
+  return (await PdfTemplate.load(pdf)).pageTexts().map(compact);
+}
+
+let helvetica: Promise<{ widthOfTextAtSize: (text: string, size: number) => number }> | undefined;
+
+/**
+ * The width of text as a content stream draws it in a standard font: the sum of the glyph widths.
+ * pdf-lib adds kerning pairs when it measures a string, and a `Tj` does not.
+ */
+export async function widthOf(text: string, size: number, font: StandardFonts = StandardFonts.Helvetica): Promise<number> {
+  const embedded = font === StandardFonts.Helvetica
+    ? await (helvetica ??= PDFDocument.create().then((document) => document.embedFont(StandardFonts.Helvetica)))
+    : await (await PDFDocument.create()).embedFont(font);
+  return [...text].reduce((sum, char) => sum + embedded.widthOfTextAtSize(char, size), 0);
+}

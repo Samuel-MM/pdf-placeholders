@@ -77,7 +77,7 @@ template.warnings;
 |---|---|
 | `NO_SELECTABLE_TEXT` | A page has no readable text, usually because text was converted to outlines. |
 | `UNSUPPORTED_FONT_ENCODING` | A template font uses an encoding that is not supported yet; its text is ignored. |
-| `REPEATED_TEXT_BLOCK` | A text block is drawn more than once, so every copy receives the same value. |
+| `REPEATED_TEXT_BLOCK` | A text block that was filled is drawn more than once, for example on several pages. Each copy is filled on its own. |
 
 ## Fonts
 
@@ -197,12 +197,17 @@ For horizontal text, time grows linearly with the number of placeholders: a page
 
 ## Limitations
 
-- A placeholder must sit on a single line. Values are not wrapped onto new lines; they are scaled down to fit instead.
+- Values are not wrapped onto new lines; they are scaled down to fit instead. A placeholder that spans lines gets its value on its first line, and the text after it closes up.
+- Text that the library writes for a text box (form XObject) is drawn by the page, after the box. It is not clipped by the box, and it is drawn over anything the box draws later. That applies to the value and to text that moved with it. Where a box is drawn more than once and its copies are laid out differently, it also applies to text that one copy keeps and another moves.
 - Kerning pairs are not applied to the new text.
 - Right alignment is detected only inside text boxes (form XObjects). Elsewhere, use `align: { key: 'end' }`.
 - Text converted to outlines (shapes) cannot be found. `template.warnings` reports pages without selectable text.
 - Password protected PDFs are rejected.
 - Node.js only for now.
+
+## Upgrading from 0.3
+
+Existing calls keep working. The `REPEATED_TEXT_BLOCK` warning has a new message, because each copy of a text block is now filled on its own. See the [changelog](CHANGELOG.md) for the fixes.
 
 ## Upgrading from 0.2
 

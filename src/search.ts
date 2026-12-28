@@ -13,11 +13,14 @@ export interface LineGlyph {
   end: number;
 }
 
-export interface TextLine {
+export interface LineShape {
   frame: Matrix;
   fontSize: number;
   glyphs: LineGlyph[];
-  matches: PlaceholderMatch[];
+}
+
+export interface TextLine<T extends PlaceholderMatch = PlaceholderMatch> extends LineShape {
+  matches: T[];
 }
 
 export type Delimiters = readonly [open: string, close: string];
@@ -97,6 +100,7 @@ export class GlyphIndex {
   private readonly byY: PositionedGlyph[];
   private readonly ys: Float64Array;
   private readonly positions = new Map<PlacedGlyph, PositionedGlyph>();
+  private readonly shapes = new Map<PlacedGlyph, LineShape>();
 
   constructor(glyphs: PlacedGlyph[]) {
     for (const glyph of glyphs) {
@@ -116,6 +120,17 @@ export class GlyphIndex {
     const [startX, startY] = applyToPoint(device, 0, 0);
     const [endX, endY] = applyToPoint(device, glyph.advance, 0);
     return { glyph, startX, startY, endX, endY };
+  }
+
+  // The line is the same for every match that starts at the glyph, so it is kept: a match is split
+  // by line before it is grouped, and both steps ask for it.
+  lineAround(anchor: PlacedGlyph): LineShape {
+    let shape = this.shapes.get(anchor);
+    if (!shape) {
+      shape = shapeAround(anchor, this);
+      this.shapes.set(anchor, shape);
+    }
+    return shape;
   }
 
   near(frame: Matrix, tolerance: number): PositionedGlyph[] {
@@ -143,8 +158,7 @@ function project(inverseFrame: Matrix, position: PositionedGlyph): { start: numb
   return { start, end, baseline };
 }
 
-export function buildLine(match: PlaceholderMatch, index: GlyphIndex): TextLine {
-  const anchor = match.glyphs[0];
+function shapeAround(anchor: PlacedGlyph, index: GlyphIndex): LineShape {
   const frame = deviceMatrix(anchor);
   const inverseFrame = invert(frame);
   const fontSize = Math.abs(anchor.state.fontSize) || 1;
@@ -156,21 +170,65 @@ export function buildLine(match: PlaceholderMatch, index: GlyphIndex): TextLine 
     .filter((item) => Math.abs(item.baseline) <= tolerance && item.end >= item.start - 1e-6)
     .sort(byPosition);
 
+  // A glyph whose advance runs backwards, as in mirrored text, is not in its own line.
   const anchorPosition = sameBaseline.findIndex((item) => item.glyph === anchor);
+  if (anchorPosition < 0) return { frame, fontSize, glyphs: [] };
   let first = anchorPosition;
   while (first > 0 && sameBaseline[first].start - sameBaseline[first - 1].end <= maxGap) first -= 1;
   let last = anchorPosition;
   while (last < sameBaseline.length - 1 && sameBaseline[last + 1].start - sameBaseline[last].end <= maxGap) last += 1;
 
   const glyphs = sameBaseline.slice(first, last + 1).map(({ glyph, start, end }) => ({ glyph, start, end }));
-  return { frame, fontSize, glyphs, matches: [match] };
+  return { frame, fontSize, glyphs };
+}
+
+export function buildLine<T extends PlaceholderMatch>(match: T, index: GlyphIndex): TextLine<T> {
+  return { ...index.lineAround(match.glyphs[0]), matches: [match] };
+}
+
+// A glyph that no line can place, because its advance runs backwards, stays with the piece of the
+// glyph drawn before it, or after it when it comes first.
+export function splitMatchByLine(match: PlaceholderMatch, index: GlyphIndex): PlacedGlyph[][] {
+  const pieceOf = new Map<PlacedGlyph, number>();
+  let pieces = 0;
+  let unplaced = 0;
+  let remaining = match.glyphs;
+  while (remaining.length > 0) {
+    const wanted = new Set(remaining);
+    const members = index.lineAround(remaining[0]).glyphs.filter((item) => wanted.has(item.glyph));
+    if (members.length === remaining.length && pieces === 0 && unplaced === 0) return [match.glyphs];
+    if (members.length === 0) {
+      unplaced += 1;
+      remaining = remaining.slice(1);
+      continue;
+    }
+    for (const item of members) pieceOf.set(item.glyph, pieces);
+    pieces += 1;
+    remaining = remaining.filter((glyph) => !pieceOf.has(glyph));
+  }
+  if (pieces <= 1) return [match.glyphs];
+
+  const result: PlacedGlyph[][] = Array.from({ length: pieces }, () => []);
+  const leading: PlacedGlyph[] = [];
+  let previous = -1;
+  for (const glyph of match.glyphs) {
+    const piece = pieceOf.get(glyph) ?? previous;
+    if (piece < 0) {
+      leading.push(glyph);
+      continue;
+    }
+    if (leading.length > 0) result[piece].push(...leading.splice(0));
+    result[piece].push(glyph);
+    previous = piece;
+  }
+  return result;
 }
 
 function byPosition(first: LineGlyph, second: LineGlyph): number {
   return first.start - second.start || first.glyph.sequence - second.glyph.sequence;
 }
 
-function mergeLines(base: TextLine, extra: TextLine, index: GlyphIndex): TextLine {
+function mergeLines<T extends PlaceholderMatch>(base: TextLine<T>, extra: TextLine<T>, index: GlyphIndex): TextLine<T> {
   const inverseFrame = invert(base.frame);
   const seen = new Set(base.glyphs.map((item) => item.glyph));
   const glyphs = [...base.glyphs];
@@ -184,12 +242,12 @@ function mergeLines(base: TextLine, extra: TextLine, index: GlyphIndex): TextLin
   return { ...base, glyphs, matches: [...base.matches, ...extra.matches] };
 }
 
-export function groupMatchesIntoLines(matches: PlaceholderMatch[], index: GlyphIndex): TextLine[] {
-  const lines: TextLine[] = [];
-  const lineOf = new Map<PlacedGlyph, TextLine>();
+export function groupMatchesIntoLines<T extends PlaceholderMatch>(matches: T[], index: GlyphIndex): TextLine<T>[] {
+  const lines: TextLine<T>[] = [];
+  const lineOf = new Map<PlacedGlyph, TextLine<T>>();
   for (const match of matches) {
     let line = buildLine(match, index);
-    const overlapping = new Set<TextLine>();
+    const overlapping = new Set<TextLine<T>>();
     for (const item of line.glyphs) {
       const other = lineOf.get(item.glyph);
       if (other) overlapping.add(other);

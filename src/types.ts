@@ -47,7 +47,8 @@ export type PlaceholderValues = Record<string, string | number | null | undefine
  *   exported with text converted to outlines. Placeholders on it cannot be found.
  * - `UNSUPPORTED_FONT_ENCODING`: a font of the template uses an encoding that is not supported yet,
  *   so text written with it is ignored.
- * - `REPEATED_TEXT_BLOCK`: a text block is drawn more than once, so every copy receives the same value.
+ * - `REPEATED_TEXT_BLOCK`: a text block that was filled is drawn more than once, for example on several
+ *   pages. Each copy is filled on its own. Text written for it is drawn by the page, after the block.
  */
 export type PdfWarningCode = 'NO_SELECTABLE_TEXT' | 'UNSUPPORTED_FONT_ENCODING' | 'REPEATED_TEXT_BLOCK';
 
