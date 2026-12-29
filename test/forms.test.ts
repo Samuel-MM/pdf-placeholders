@@ -211,6 +211,22 @@ describe('a text box that is drawn more than once', () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0].message).toMatch(/Each copy was filled on its own/);
   });
+
+  it('fills a box on the page where the text around it matches, and keeps it on the other', async () => {
+    const amount = { content: 'BT /F1 12 Tf 0 0 Td (100) Tj ET', bbox: [0, -4, 100, 14] as [number, number, number, number] };
+    const pageWith = async (label: string) => `BT /F1 12 Tf 40 300 Td (${label}) Tj ET q 1 0 0 1 ${40 + await widthOf(label, 12)} 300 cm /B Do Q`;
+    const bytes = await rawPdf([await pageWith('Total: '), await pageWith('Item: ')], { forms: { B: amount } });
+    const template = await PdfTemplate.load(bytes, { patterns: { total: /(?<=Total: )\d+/ } });
+    expect(template.searchText()).toEqual(['Total: 100', 'Item: 100']);
+
+    const { pdf, report } = await template.fill({ total: '250' });
+    expect(report.replaced.map((item) => item.page)).toEqual([0]);
+    expect((await PdfTemplate.load(pdf)).pageTexts()).toEqual(['Total: 250', 'Item: 100']);
+    const [before] = await locate(bytes, '100', 2).then((found) => found.filter((item) => item.page === 1));
+    const [after] = await locate(pdf, '100');
+    expect(after).toMatchObject({ page: 1, y: before.y });
+    expect(after.x).toBeCloseTo(before.x, 6);
+  });
 });
 
 describe('copies of a text box that inherit different spacing', () => {

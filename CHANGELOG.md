@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- Regular expressions: the `patterns` load option finds text that has no delimiters, by name, such as `{ total: /(?<=Page \d+ of )XX/ }`. A string is matched literally. Every match is filled, aligned and reported like a delimited placeholder. `delimiters: false` looks for patterns only.
+- `template.find(pattern)` locates text without making it a placeholder, for example the headings that tell the sections of a report apart.
+- `template.searchText()` returns the text of each page as the patterns see it, with a space where a reader sees a gap between words and a line break where a line ends.
+- Warning codes `MATCH_SPANS_LINES`, `UNSUPPORTED_MATCH` and `OVERLAPPING_MATCH` for matches that were left out, and an optional `key` on warnings.
+- Exported type `FoundText`.
+
+### Performance
+
+- `load` builds the text that patterns search for every template, so it takes longer: a page with 4000 placeholders loads in about 48 ms instead of 36 ms. Filling it takes as long as before.
+- Patterns are searched again on every fill after the first one, because each fill reads the PDF again.
+
 ## 0.3.1
 
 ### Changed

@@ -37,11 +37,18 @@ import {
 import {
   type Delimiters,
   GlyphIndex,
-  type PlaceholderMatch,
+  type Occurrence,
+  type SearchPattern,
+  SearchText,
   type TextLine,
+  type TextMatch,
+  delimitedOccurrences,
   deviceMatrix,
-  findPlaceholders,
   groupMatchesIntoLines,
+  isWidenedDuplicate,
+  matchProblem,
+  patternOccurrences,
+  resolveOverlaps,
   splitMatchByLine,
 } from './search.js';
 import type {
@@ -50,10 +57,16 @@ import type {
   FillReport,
   FillResult,
   FontSource,
+  FoundText,
   PdfWarning,
   PlaceholderInfo,
   ResolvedAlignment,
 } from './types.js';
+
+export interface SearchConfig {
+  delimiters: Delimiters | null;
+  patterns: SearchPattern[];
+}
 
 type ScopeOwner =
   | { kind: 'page'; page: PDFPage; resources: PDFDict }
@@ -62,10 +75,14 @@ type ScopeOwner =
 interface PageModel {
   page: PDFPage;
   text: PageText;
-  matches: PlaceholderMatch[];
+  matches: Occurrence[];
+  search: SearchText | null;
+  index: GlyphIndex | null;
+  reading: ReadingLayout | null;
+  warnings: PdfWarning[];
 }
 
-interface Piece extends PlaceholderMatch {
+interface Piece extends TextMatch {
   value: string;
   first: boolean;
 }
@@ -182,6 +199,82 @@ const KERN_TOLERANCE = 1e-3;
 // After these operators the position of text no longer depends on the text shown before.
 const SETS_TEXT_POSITION = new Set(['Td', 'TD', 'Tm', 'T*', "'", '"', 'BT', 'ET']);
 
+interface ReadingLayout {
+  order: Int32Array;
+  line: Int32Array;
+  place: Int32Array;
+  x: Float64Array;
+}
+
+function readingLayout(glyphs: PlacedGlyph[]): ReadingLayout {
+  const count = glyphs.length;
+  const x = new Float64Array(count);
+  const heights = new Float64Array(count);
+  // Pages have far fewer baselines than glyphs, so the glyphs are bucketed by height and only the
+  // heights are sorted.
+  const byHeight = new Map<number, number[]>();
+  for (let index = 0; index < count; index += 1) {
+    const glyph = glyphs[index];
+    const device = deviceMatrix(glyph);
+    x[index] = device[4];
+    heights[index] = Math.abs(glyph.state.fontSize * Math.hypot(device[2], device[3])) || 1;
+    const bucket = byHeight.get(device[5]);
+    if (bucket) bucket.push(index);
+    else byHeight.set(device[5], [index]);
+  }
+  const order = new Int32Array(count);
+  const line = new Int32Array(count);
+  const place = new Int32Array(count);
+  let position = 0;
+  let current = -1;
+  let lineY = 0;
+  let lineHeight = 0;
+  for (const y of [...byHeight.keys()].sort((first, second) => second - first)) {
+    for (const index of byHeight.get(y) ?? []) {
+      if (current < 0 || !(Math.abs(lineY - y) <= Math.min(lineHeight, heights[index]) * 0.4)) {
+        current += 1;
+        lineY = y;
+        lineHeight = heights[index];
+      }
+      line[index] = current;
+      place[index] = position;
+      order[position] = index;
+      position += 1;
+    }
+  }
+  return { order, line, place, x };
+}
+
+function readingLines(glyphs: PlacedGlyph[]): PlacedGlyph[][] {
+  const { order, line, x } = readingLayout(glyphs);
+  const lines: number[][] = [];
+  for (const index of order) {
+    if (line[index] === lines.length) lines.push([index]);
+    else lines[line[index]].push(index);
+  }
+  return lines.map((members) => members.sort((first, second) => x[first] - x[second]).map((index) => glyphs[index]));
+}
+
+function locate(first: PlacedGlyph): Pick<FoundText, 'x' | 'y' | 'fontName' | 'fontSize'> {
+  const device = deviceMatrix(first);
+  const [x, y] = applyToPoint(device, 0, 0);
+  return {
+    x,
+    y,
+    fontName: first.state.font?.baseName ?? '',
+    fontSize: Math.abs(first.state.fontSize * Math.hypot(device[2], device[3])),
+  };
+}
+
+function countOf(count: number, one: string, many: string): string {
+  return count === 1 ? `1 ${one}` : `${count} ${many}`;
+}
+
+// The label of a placeholder that wraps has the whitespace of the PDF.
+function oneLine(label: string): string {
+  return label.replace(/\s+/g, ' ');
+}
+
 function frameLength(frame: Matrix, glyph: PlacedGlyph, length: number): number {
   const inverse = invert(frame);
   const device = deviceMatrix(glyph);
@@ -206,11 +299,15 @@ export class TemplateDocument {
   private readonly pages: PageModel[];
   private consumed = false;
 
-  private constructor(private readonly document: PDFDocument, private readonly delimiters: Delimiters) {
-    this.pages = document.getPages().map((page) => this.modelPage(page));
+  private constructor(
+    private readonly document: PDFDocument,
+    private readonly config: SearchConfig,
+    private readonly inspecting: boolean,
+  ) {
+    this.pages = document.getPages().map((page, index) => this.modelPage(page, index));
   }
 
-  static async open(bytes: Uint8Array, delimiters: Delimiters): Promise<TemplateDocument> {
+  static async open(bytes: Uint8Array, config: SearchConfig, inspecting = true): Promise<TemplateDocument> {
     let document: PDFDocument;
     try {
       document = await PDFDocument.load(bytes, { updateMetadata: false });
@@ -222,7 +319,7 @@ export class TemplateDocument {
       throw new PdfPlaceholdersError('INVALID_PDF', 'This file could not be read as a PDF.', { cause: error });
     }
     document.registerFontkit(cachedFontkit);
-    return new TemplateDocument(document, delimiters);
+    return new TemplateDocument(document, config, inspecting);
   }
 
   claim(): boolean {
@@ -241,6 +338,7 @@ export class TemplateDocument {
           page,
         });
       }
+      warnings.push(...model.warnings);
     });
     for (const font of this.fontCache.values()) {
       if (!font.supported) {
@@ -297,52 +395,134 @@ export class TemplateDocument {
     return { scope, matrix: formMatrix(stream), bbox: formBBox(stream) };
   }
 
-  private modelPage(page: PDFPage): PageModel {
+  private modelPage(page: PDFPage, pageIndex: number): PageModel {
     const resources = page.node.normalizedEntries().Resources;
     const root = this.createScope(readPageContent(page), resources, null, { kind: 'page', page, resources });
     const text = interpretPage(root);
-    return { page, text, matches: findPlaceholders(text.glyphs, this.delimiters) };
+    const { delimiters, patterns } = this.config;
+    const search = this.inspecting || patterns.length > 0 ? SearchText.of(text.glyphs) : null;
+    const model: PageModel = { page, text, matches: [], search, index: null, reading: null, warnings: [] };
+
+    const delimited = delimiters ? delimitedOccurrences(text.glyphs, search, delimiters) : [];
+    const candidates = [...delimited];
+    if (search) {
+      patterns.forEach((pattern, position) => {
+        const found = patternOccurrences(text.glyphs, search, pattern, position + 1);
+        if (found.length === 0) return;
+        const index = this.indexOf(model);
+        const fitting: Occurrence[] = [];
+        let spanning = 0;
+        let unsupported = 0;
+        for (const occurrence of found) {
+          const problem = matchProblem(occurrence, index);
+          if (problem === null) fitting.push(occurrence);
+          else if (problem === 'spans') spanning += 1;
+          else unsupported += 1;
+        }
+        if (spanning > 0) {
+          model.warnings.push({
+            code: 'MATCH_SPANS_LINES',
+            message: `${countOf(spanning, 'match', 'matches')} of "${pattern.key}" on page ${pageIndex + 1} ${spanning === 1 ? 'spans more than one line and was' : 'span more than one line and were'} left out. A match must sit on a single line.`,
+            page: pageIndex,
+            key: pattern.key,
+          });
+        }
+        // A delimited placeholder in such text is kept, and filling it fails: its author put it
+        // there. A pattern can match text that nobody meant to fill, and must not make every fill fail.
+        if (unsupported > 0) {
+          model.warnings.push({
+            code: 'UNSUPPORTED_MATCH',
+            message: `${countOf(unsupported, 'match', 'matches')} of "${pattern.key}" on page ${pageIndex + 1} ${unsupported === 1 ? 'is' : 'are'} in text that is drawn in a way that cannot be filled, such as mirrored text, and ${unsupported === 1 ? 'was' : 'were'} left out.`,
+            page: pageIndex,
+            key: pattern.key,
+          });
+        }
+        candidates.push(...fitting);
+      });
+    }
+
+    // Delimited placeholders never overlap each other and are already in drawing order.
+    let kept: Occurrence[] = delimited;
+    if (candidates.length > delimited.length) {
+      const resolved = resolveOverlaps(candidates);
+      kept = resolved.kept;
+      const groups = new Map<string, { occurrence: Occurrence; winner: Occurrence; count: number }>();
+      for (const { occurrence, winner } of resolved.dropped) {
+        if (isWidenedDuplicate({ occurrence, winner })) continue;
+        // Every delimited placeholder has matcher 0, so only the key tells two of them apart.
+        const pair = JSON.stringify([occurrence.matcher, occurrence.key, winner.matcher, winner.key]);
+        const group = groups.get(pair) ?? { occurrence, winner, count: 0 };
+        group.count += 1;
+        groups.set(pair, group);
+      }
+      for (const { occurrence, winner, count } of groups.values()) {
+        const left = occurrence.matcher === 0
+          ? `${countOf(count, 'occurrence', 'occurrences')} of the placeholder ${oneLine(occurrence.label)}`
+          : `${countOf(count, 'match', 'matches')} of "${occurrence.key}"`;
+        // A pattern can share its key with a delimited placeholder, so the keys do not say which it is.
+        const other = winner.matcher === 0
+          ? `the placeholder ${oneLine(winner.label)}`
+          : winner.matcher === occurrence.matcher ? `another match of "${winner.key}"` : `a match of "${winner.key}"`;
+        model.warnings.push({
+          code: 'OVERLAPPING_MATCH',
+          message: `${left} on page ${pageIndex + 1} ${count === 1 ? 'shares' : 'share'} text with ${other}, which comes first, and ${count === 1 ? 'was' : 'were'} left out.`,
+          page: pageIndex,
+          key: occurrence.key,
+        });
+      }
+    }
+    model.matches = kept;
+    return model;
+  }
+
+  private indexOf(model: PageModel): GlyphIndex {
+    model.index ??= new GlyphIndex(model.text.glyphs);
+    return model.index;
+  }
+
+  private inReadingOrder<T>(model: PageModel, items: T[], firstGlyph: (item: T) => PlacedGlyph): T[] {
+    if (items.length < 2) return items;
+    model.reading ??= readingLayout(model.text.glyphs);
+    const { line, place, x } = model.reading;
+    return [...items].sort((first, second) => {
+      const one = firstGlyph(first).sequence;
+      const other = firstGlyph(second).sequence;
+      return line[one] - line[other] || x[one] - x[other] || place[one] - place[other];
+    });
   }
 
   placeholders(): PlaceholderInfo[] {
-    return this.pages.flatMap((model, page) => model.matches.map((match) => {
-      const first = match.glyphs[0];
-      const device = deviceMatrix(first);
-      const [x, y] = applyToPoint(device, 0, 0);
-      return {
-        key: match.key,
-        label: match.label,
-        page,
-        x,
-        y,
-        fontName: first.state.font?.baseName ?? '',
-        fontSize: Math.abs(first.state.fontSize * Math.hypot(device[2], device[3])),
-      };
-    }));
+    return this.pages.flatMap((model, page) => model.matches.map((match) => ({
+      key: match.key,
+      label: match.label,
+      page,
+      ...locate(match.glyphs[0]),
+    })));
   }
 
   pageTexts(): string[] {
-    return this.pages.map((model) => {
-      const positioned = model.text.glyphs.map((glyph) => {
-        const device = deviceMatrix(glyph);
-        const [x, y] = applyToPoint(device, 0, 0);
-        const height = Math.abs(glyph.state.fontSize * Math.hypot(device[2], device[3])) || 1;
-        return { glyph, x, y, height };
-      });
-      positioned.sort((first, second) => second.y - first.y);
-      const lines: (typeof positioned)[] = [];
-      for (const item of positioned) {
-        const line = lines[lines.length - 1];
-        if (line && Math.abs(line[0].y - item.y) <= Math.min(line[0].height, item.height) * 0.4) {
-          line.push(item);
-        } else {
-          lines.push([item]);
-        }
+    return this.pages.map((model) => readingLines(model.text.glyphs)
+      .map((line) => line.map((glyph) => glyph.unicode).join(''))
+      .join('\n'));
+  }
+
+  searchText(): string[] {
+    return this.pages.map((model) => model.search?.text ?? '');
+  }
+
+  find(regex: RegExp): FoundText[] {
+    const found: FoundText[] = [];
+    this.pages.forEach((model, page) => {
+      if (!model.search) return;
+      const matches = patternOccurrences(model.text.glyphs, model.search, { key: '', regex }, 1);
+      if (matches.length === 0) return;
+      const index = this.indexOf(model);
+      const { kept } = resolveOverlaps(matches.filter((occurrence) => matchProblem(occurrence, index) === null));
+      for (const match of this.inReadingOrder(model, kept, (item) => item.glyphs[0])) {
+        found.push({ text: match.text, captures: [...match.captures], groups: { ...match.groups }, page, ...locate(match.glyphs[0]) });
       }
-      return lines
-        .map((line) => line.sort((first, second) => first.x - second.x).map((item) => item.glyph.unicode).join(''))
-        .join('\n');
     });
+    return found;
   }
 
   private async embedFont(key: string, bytes: Uint8Array | StandardFonts): Promise<PDFFont> {
@@ -573,14 +753,14 @@ export class TemplateDocument {
       });
 
       const root = model.text.scopes[0];
-      const index = new GlyphIndex(model.text.glyphs);
+      const index = this.indexOf(model);
       const pieces: Piece[] = [];
       for (const match of matches) {
         const value = normalizedValues.get(match.key) ?? '';
         // A placeholder that spans lines keeps its value on the first one. The others are emptied,
         // each with its own line, so the text after them closes up.
         splitMatchByLine(match, index).forEach((glyphs, position) => {
-          pieces.push({ key: match.key, label: match.label, glyphs, value: position === 0 ? value : '', first: position === 0 });
+          pieces.push({ key: match.key, label: match.label, glyphs, value: position === 0 ? match.before + value + match.after : '', first: position === 0 });
         });
       }
       for (const line of groupMatchesIntoLines(pieces, index)) {
@@ -769,7 +949,7 @@ export class TemplateDocument {
     return Math.max(0.3, (maxWidth - fixedWidth) / full);
   }
 
-  private matchWidth(line: TextLine<Piece>, match: PlaceholderMatch): number {
+  private matchWidth(line: TextLine<Piece>, match: TextMatch): number {
     const members = new Set(match.glyphs);
     const positions = line.glyphs.filter((item) => members.has(item.glyph));
     if (positions.length === 0) return 0;
