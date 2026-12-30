@@ -12,7 +12,7 @@ import {
   StandardFonts,
 } from '@pdfme/pdf-lib';
 
-import { type Operation, type Token, bytesToken, parseContentStream, serializeContentStream } from './contentStream.js';
+import { type Operation, type Token, bytesToken, nameToken, operation, parseContentStream, serializeContentStream } from './contentStream.js';
 import { PdfPlaceholdersError } from './errors.js';
 import { cachedFontkit, coversText, toBytes } from './fontkitCache.js';
 import { PdfFontInfo, decodeStream } from './fonts.js';
@@ -60,6 +60,8 @@ import type {
   FoundText,
   PdfWarning,
   PlaceholderInfo,
+  PlaceholderMatch,
+  ReplacedPlaceholder,
   ResolvedAlignment,
 } from './types.js';
 
@@ -68,14 +70,35 @@ export interface SearchConfig {
   patterns: SearchPattern[];
 }
 
+export const MISSING = Symbol('missing');
+export const UNTOUCHED = Symbol('untouched');
+export type Resolution = string | typeof MISSING | typeof UNTOUCHED;
+
+export interface OccurrenceInfo {
+  id: number;
+  rank: number;
+  label: string;
+  match: PlaceholderMatch;
+}
+
+export interface FillPlan {
+  resolutions: Resolution[];
+  occurrences: OccurrenceInfo[];
+  givenKeys: string[];
+}
+
 type ScopeOwner =
   | { kind: 'page'; page: PDFPage; resources: PDFDict }
   | { kind: 'form'; ref: PDFRef; stream: PDFStream; resources: PDFDict };
 
+interface LocatedOccurrence extends Occurrence {
+  id: number;
+}
+
 interface PageModel {
   page: PDFPage;
   text: PageText;
-  matches: Occurrence[];
+  matches: LocatedOccurrence[];
   search: SearchText | null;
   index: GlyphIndex | null;
   reading: ReadingLayout | null;
@@ -83,6 +106,7 @@ interface PageModel {
 }
 
 interface Piece extends TextMatch {
+  id: number;
   value: string;
   first: boolean;
 }
@@ -102,6 +126,7 @@ interface Replacement {
 interface ScopeEdits {
   removals: Map<number, PlacedGlyph[]>;
   insertions: Map<number, Operation[]>;
+  swaps: Map<number, Operation>;
 }
 
 function readPageContent(page: PDFPage): Uint8Array {
@@ -275,6 +300,20 @@ function oneLine(label: string): string {
   return label.replace(/\s+/g, ' ');
 }
 
+const MAX_NAMED_MISSING = 20;
+
+export function assertNoMissingValues(plan: FillPlan): void {
+  const missing = plan.occurrences
+    .filter((info) => plan.resolutions[info.id] === MISSING)
+    .sort((first, second) => first.rank - second.rank);
+  if (missing.length === 0) return;
+  const named = missing.slice(0, MAX_NAMED_MISSING).map(({ label, match }) => {
+    return `${oneLine(label)} (key "${match.key}", page ${match.page + 1})`;
+  });
+  const more = missing.length > named.length ? ` and ${missing.length - named.length} more` : '';
+  throw new PdfPlaceholdersError('MISSING_VALUE', `No value was given for ${named.join(', ')}${more}.`);
+}
+
 function frameLength(frame: Matrix, glyph: PlacedGlyph, length: number): number {
   const inverse = invert(frame);
   const device = deviceMatrix(glyph);
@@ -297,6 +336,7 @@ export class TemplateDocument {
   private readonly formScopes = new Map<PDFRef, ContentScope>();
   private readonly patternCopies = new Map<PDFDict | PDFStream, Map<string, PDFRef>>();
   private readonly pages: PageModel[];
+  private readonly described: OccurrenceInfo[];
   private consumed = false;
 
   private constructor(
@@ -305,6 +345,14 @@ export class TemplateDocument {
     private readonly inspecting: boolean,
   ) {
     this.pages = document.getPages().map((page, index) => this.modelPage(page, index));
+    let id = 0;
+    for (const model of this.pages) {
+      for (const match of model.matches) {
+        match.id = id;
+        id += 1;
+      }
+    }
+    this.described = inspecting ? this.describe() : [];
   }
 
   static async open(bytes: Uint8Array, config: SearchConfig, inspecting = true): Promise<TemplateDocument> {
@@ -471,7 +519,7 @@ export class TemplateDocument {
         });
       }
     }
-    model.matches = kept;
+    model.matches = kept.map((occurrence) => ({ ...occurrence, id: -1 }));
     return model;
   }
 
@@ -491,13 +539,49 @@ export class TemplateDocument {
     });
   }
 
+  private describe(): OccurrenceInfo[] {
+    const ordered: { match: LocatedOccurrence; page: number }[] = [];
+    this.pages.forEach((model, page) => {
+      for (const match of this.inReadingOrder(model, model.matches, (item) => item.glyphs[0])) ordered.push({ match, page });
+    });
+    const counts = new Map<string, number>();
+    for (const { match } of ordered) counts.set(match.key, (counts.get(match.key) ?? 0) + 1);
+    const seen = new Map<string, number>();
+    return ordered.map(({ match, page }, rank) => {
+      const index = seen.get(match.key) ?? 0;
+      seen.set(match.key, index + 1);
+      return {
+        id: match.id,
+        rank,
+        label: match.label,
+        match: {
+          key: match.key,
+          index,
+          count: counts.get(match.key) ?? 1,
+          text: match.text,
+          captures: match.captures,
+          groups: match.groups,
+          page,
+          ...locate(match.glyphs[0]),
+        },
+      };
+    });
+  }
+
+  occurrences(): OccurrenceInfo[] {
+    return this.described;
+  }
+
   placeholders(): PlaceholderInfo[] {
-    return this.pages.flatMap((model, page) => model.matches.map((match) => ({
+    return this.described.map(({ label, match }) => ({
       key: match.key,
-      label: match.label,
-      page,
-      ...locate(match.glyphs[0]),
-    })));
+      label,
+      page: match.page,
+      x: match.x,
+      y: match.y,
+      fontName: match.fontName,
+      fontSize: match.fontSize,
+    }));
   }
 
   pageTexts(): string[] {
@@ -696,11 +780,12 @@ export class TemplateDocument {
       font = await this.embedFont('standard', StandardFonts.Helvetica);
       bytes = font.encodeText(value).asBytes();
     } catch (error) {
-      throw new PdfPlaceholdersError(
-        'MISSING_GLYPHS',
-        `Could not write "${value}" in place of ${match.label}: none of the available fonts includes every character of it. Provide a font that covers these characters.`,
-        { cause: error },
-      );
+      // The text a function is given has a line break where a delimited placeholder spans lines, so
+      // a value built from it can have one too. No font has a glyph for it.
+      const reason = /[\n\r\u2028\u2029]/.test(value)
+        ? 'it has a line break, and a value is written on one line. Replace the line break with a space.'
+        : 'none of the available fonts includes every character of it. Provide a font that covers these characters.';
+      throw new PdfPlaceholdersError('MISSING_GLYPHS', `Could not write "${value}" in place of ${match.label}: ${reason}`, { cause: error });
     }
     const standard = font;
     return {
@@ -716,63 +801,64 @@ export class TemplateDocument {
     };
   }
 
-  async fill(normalizedValues: Map<string, string>, options: FillOptions = {}): Promise<FillResult> {
+  async fill(plan: FillPlan, options: FillOptions = {}): Promise<FillResult> {
     const onMissing = options.onMissing ?? 'keep';
-    const withoutValue = [...new Set(this.pages.flatMap((model) => model.matches)
-      .filter((match) => !normalizedValues.has(match.key))
-      .map((match) => match.label))];
-    if (onMissing === 'throw' && withoutValue.length > 0) {
-      throw new PdfPlaceholdersError('MISSING_VALUE', `No value was given for ${withoutValue.join(', ')}.`);
+    const found = this.pages.reduce((sum, model) => sum + model.matches.length, 0);
+    if (found !== plan.resolutions.length) {
+      throw new PdfPlaceholdersError('INVALID_PDF', 'The template did not read the same way twice, so it could not be filled.');
     }
-    if (onMissing === 'remove') {
-      for (const model of this.pages) {
-        for (const match of model.matches) {
-          if (!normalizedValues.has(match.key)) normalizedValues.set(match.key, '');
-        }
-      }
-    }
-
     const report: FillReport = { replaced: [], missingValues: [], unusedValues: [], warnings: [] };
-    const usedKeys = new Set<string>();
+    const written: { rank: number; entry: ReplacedPlaceholder }[] = [];
+    const missingKeys = new Set<string>();
+    const foundKeys = new Set<string>();
     const requested = new Set<PlacedGlyph>();
     const edits = new Map<ContentScope, ScopeEdits>();
     const editsFor = (scope: ContentScope): ScopeEdits => {
       let entry = edits.get(scope);
       if (!entry) {
-        entry = { removals: new Map(), insertions: new Map() };
+        entry = { removals: new Map(), insertions: new Map(), swaps: new Map() };
         edits.set(scope, entry);
       }
       return entry;
     };
 
     for (const [pageIndex, model] of this.pages.entries()) {
-      const matches = model.matches.filter((match) => {
-        if (normalizedValues.has(match.key)) return true;
-        if (!report.missingValues.includes(match.key)) report.missingValues.push(match.key);
-        return false;
-      });
-
       const root = model.text.scopes[0];
-      const index = this.indexOf(model);
       const pieces: Piece[] = [];
-      for (const match of matches) {
-        const value = normalizedValues.get(match.key) ?? '';
+      for (const match of model.matches) {
+        foundKeys.add(match.key);
+        const resolution = plan.resolutions[match.id];
+        // An untouched occurrence is not laid out, like a kept one: its glyphs stay in the stream
+        // and move with their line when another replacement shifts it.
+        if (resolution === UNTOUCHED) continue;
+        if (resolution === MISSING && onMissing !== 'remove') {
+          missingKeys.add(match.key);
+          continue;
+        }
+        const value = resolution === MISSING ? '' : resolution;
         // A placeholder that spans lines keeps its value on the first one. The others are emptied,
         // each with its own line, so the text after them closes up.
-        splitMatchByLine(match, index).forEach((glyphs, position) => {
-          pieces.push({ key: match.key, label: match.label, glyphs, value: position === 0 ? match.before + value + match.after : '', first: position === 0 });
+        const parts = splitMatchByLine(match, this.indexOf(model));
+        parts.forEach((glyphs, position) => {
+          pieces.push({
+            id: match.id,
+            key: match.key,
+            label: match.label,
+            glyphs,
+            value: position === 0 ? match.before + value + match.after : '',
+            first: position === 0,
+          });
         });
       }
+      if (pieces.length === 0) continue;
+      const index = this.indexOf(model);
       for (const line of groupMatchesIntoLines(pieces, index)) {
         if (line.glyphs.length === 0) {
           throw new PdfPlaceholdersError('INVALID_PDF', `The text of ${line.matches[0].label} is drawn in a way that is not supported, so it could not be replaced.`);
         }
         const alignment = lineAlignment(line, model.page, requestedAlignment(line, options.align));
         const replacements: Replacement[] = [];
-        for (const piece of line.matches) {
-          usedKeys.add(piece.key);
-          replacements.push(await this.prepareReplacement(piece, options, root));
-        }
+        for (const piece of line.matches) replacements.push(await this.prepareReplacement(piece, options, root));
         const scale = this.fitScale(line, replacements, alignment, model.page, options);
         const layout = this.layoutLine(line, replacements, alignment, scale, root);
 
@@ -786,7 +872,19 @@ export class TemplateDocument {
         }
         for (const replacement of replacements) {
           if (!replacement.match.first) continue;
-          report.replaced.push({ key: replacement.match.key, page: pageIndex, font: replacement.source, alignment, scale });
+          const info = plan.occurrences[replacement.match.id];
+          written.push({
+            rank: info.rank,
+            entry: {
+              key: info.match.key,
+              text: info.match.text,
+              index: info.match.index,
+              page: pageIndex,
+              font: replacement.source,
+              alignment,
+              scale,
+            },
+          });
         }
       }
     }
@@ -803,13 +901,16 @@ export class TemplateDocument {
       const rewritten: Operation[] = [];
       scope.operations.forEach((op, index) => {
         const removed = scopeEdits.removals.get(index);
-        rewritten.push(...(removed ? rebuildShowOperation(op, removed) : [op]));
+        rewritten.push(...(removed ? rebuildShowOperation(op, removed) : [scopeEdits.swaps.get(index) ?? op]));
         rewritten.push(...(scopeEdits.insertions.get(index) ?? []));
       });
       this.writeScope(scope, serializeContentStream(rewritten));
     }
 
-    report.unusedValues = [...normalizedValues.keys()].filter((key) => !usedKeys.has(key));
+    // Layout goes through the lines in drawing order, and moves merged lines to the end.
+    report.replaced = written.sort((first, second) => first.rank - second.rank).map((item) => item.entry);
+    report.missingValues = [...missingKeys];
+    report.unusedValues = plan.givenKeys.filter((key) => !foundKeys.has(key));
     const pdf = await this.document.save({ useObjectStreams: true });
     return { pdf, report };
   }
@@ -835,10 +936,12 @@ export class TemplateDocument {
     }
     if (shared.size === 0) return;
 
+    const kept = this.keepUnchangedCopies(shared, editsFor, requested);
     for (const model of this.pages) {
+      const unchanged = kept.get(model);
       for (const glyph of model.text.glyphs) {
         const byOperation = shared.get(glyph.scope);
-        if (!byOperation) continue;
+        if (!byOperation || unchanged?.has(glyph.rootOp)) continue;
         let copies = byOperation.get(glyph.opIndex);
         if (!copies) {
           copies = new Map();
@@ -901,6 +1004,7 @@ export class TemplateDocument {
 
     for (const model of this.pages) {
       const root = model.text.scopes[0];
+      const unchanged = kept.get(model);
       let group: PlacedGlyph[] = [];
       const flush = () => {
         if (group.length > 0) this.insertRun(runFromGlyphs(group, deviceMatrix(group[0]), 0), root, editsFor(root));
@@ -908,7 +1012,7 @@ export class TemplateDocument {
       };
       for (const glyph of model.text.glyphs) {
         const removed = removedAt.get(glyph.scope);
-        if (!removed || requested.has(glyph)) continue;
+        if (!removed || requested.has(glyph) || unchanged?.has(glyph.rootOp)) continue;
         if (!removed.get(glyph.opIndex)?.has(streamPosition(glyph))) continue;
         const previous = group[group.length - 1];
         const continues = previous
@@ -921,6 +1025,120 @@ export class TemplateDocument {
       }
       flush();
     }
+  }
+
+  // Text written back by the page is not clipped by the box, and is drawn over what the box draws
+  // after it. A copy in which nothing was asked for is drawn from a copy of the box as it was.
+  private keepUnchangedCopies(
+    shared: Map<ContentScope, unknown>,
+    editsFor: (scope: ContentScope) => ScopeEdits,
+    requested: Set<PlacedGlyph>,
+  ): Map<PageModel, Set<number>> {
+    const users = new Map<ContentScope, ContentScope[]>();
+    for (const scope of this.formScopes.values()) {
+      for (const [, ref] of this.xObjectsListedBy(scope)) {
+        const used = this.formScopes.get(ref);
+        if (!used) continue;
+        const list = users.get(used);
+        if (list) list.push(scope);
+        else users.set(used, [scope]);
+      }
+    }
+    const changed = new Set<ContentScope>(shared.keys());
+    const pending = [...changed];
+    for (let scope = pending.pop(); scope; scope = pending.pop()) {
+      for (const user of users.get(scope) ?? []) {
+        if (changed.has(user)) continue;
+        changed.add(user);
+        pending.push(user);
+      }
+    }
+
+    const originals = new Map<PDFRef, PDFRef>();
+    // A page can draw hundreds of boxes, and pages can share one list of XObjects, so the names
+    // given are remembered and the list is not searched for every one of them.
+    const names = new Map<PDFDict, { byForm: Map<PDFRef, string>; next: number }>();
+    const kept = new Map<PageModel, Set<number>>();
+    for (const model of this.pages) {
+      const root = model.text.scopes[0];
+      const affected = new Set<number>();
+      const touched = new Set<number>();
+      for (const glyph of model.text.glyphs) {
+        if (glyph.scope === root) continue;
+        if (shared.has(glyph.scope)) affected.add(glyph.rootOp);
+        if (requested.has(glyph)) touched.add(glyph.rootOp);
+      }
+      const xObjects = this.scopeOwners.get(root)?.resources.lookup(PDFName.of('XObject'));
+      if (!(xObjects instanceof PDFDict)) continue;
+      let given = names.get(xObjects);
+      if (!given) {
+        given = { byForm: new Map(), next: 1 };
+        names.set(xObjects, given);
+      }
+      for (const opIndex of affected) {
+        if (touched.has(opIndex)) continue;
+        const [name] = root.operations[opIndex].operands;
+        const ref = name?.type === 'name' ? xObjects.get(PDFName.of(name.raw.slice(1))) : undefined;
+        if (!(ref instanceof PDFRef)) continue;
+        const original = this.originalForm(ref, changed, originals);
+        if (original === ref) continue;
+        let newName = given.byForm.get(original);
+        if (!newName) {
+          // A template that this library filled before can hold such names already.
+          do {
+            newName = `PHKept${given.next}`;
+            given.next += 1;
+          } while (xObjects.has(PDFName.of(newName)));
+          xObjects.set(PDFName.of(newName), original);
+          given.byForm.set(original, newName);
+        }
+        editsFor(root).swaps.set(opIndex, operation('Do', [nameToken(newName)]));
+        const unchanged = kept.get(model);
+        if (unchanged) unchanged.add(opIndex);
+        else kept.set(model, new Set([opIndex]));
+      }
+    }
+    return kept;
+  }
+
+  private xObjectsListedBy(scope: ContentScope): [name: PDFName, ref: PDFRef][] {
+    const xObjects = this.scopeOwners.get(scope)?.resources.lookup(PDFName.of('XObject'));
+    if (!(xObjects instanceof PDFDict)) return [];
+    const listed: [PDFName, PDFRef][] = [];
+    for (const [name, value] of xObjects.entries()) {
+      if (value instanceof PDFRef) listed.push([name, value]);
+    }
+    return listed;
+  }
+
+  private originalForm(ref: PDFRef, changed: Set<ContentScope>, originals: Map<PDFRef, PDFRef>): PDFRef {
+    const known = originals.get(ref);
+    if (known) return known;
+    const scope = this.formScopes.get(ref);
+    const owner = scope && this.scopeOwners.get(scope);
+    if (!scope || !changed.has(scope) || owner?.kind !== 'form') return ref;
+
+    const { context } = this.document;
+    const copyRef = context.nextRef();
+    // Recorded before its forms are looked at, so that a form that lists itself ends here.
+    originals.set(ref, copyRef);
+    // A fill writes new streams in place of the ones read from the file and does not modify those,
+    // so they can still be copied here.
+    const copy = owner.stream.clone(context) as PDFStream;
+    let xObjects: PDFDict | null = null;
+    for (const [name, listed] of this.xObjectsListedBy(scope)) {
+      const original = this.originalForm(listed, changed, originals);
+      if (original === listed) continue;
+      if (!xObjects) {
+        const resources = owner.resources.clone(context);
+        xObjects = (owner.resources.lookup(PDFName.of('XObject')) as PDFDict).clone(context);
+        resources.set(PDFName.of('XObject'), xObjects);
+        copy.dict.set(PDFName.of('Resources'), resources);
+      }
+      xObjects.set(name, original);
+    }
+    context.assign(copyRef, copy);
+    return copyRef;
   }
 
   private fitScale(line: TextLine<Piece>, replacements: Replacement[], alignment: ResolvedAlignment, page: PDFPage, options: FillOptions): number {

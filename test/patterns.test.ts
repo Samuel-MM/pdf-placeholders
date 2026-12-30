@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { PdfPlaceholdersError, type PdfWarning, PdfTemplate, fillPdf } from '../src/index.js';
+import { PdfPlaceholdersError, type PdfWarning, type PlaceholderMatch, PdfTemplate, fillPdf } from '../src/index.js';
 import { patternHits, searchRegex } from '../src/search.js';
-import { compact, compactTexts, fixture, locate, makePdf, rawPdf, testFonts, widthOf } from './helpers.js';
+import { certificateValues, compact, compactTexts, fixture, locate, makePdf, rawPdf, testFonts, widthOf } from './helpers.js';
 
 async function textsOf(pdf: Uint8Array): Promise<string[]> {
   return (await PdfTemplate.load(pdf)).pageTexts();
@@ -21,6 +21,11 @@ function warningsOf(template: PdfTemplate, code: PdfWarning['code']): PdfWarning
 
 describe('a report with sections and "Page n of XX" footers', () => {
   const bytes = fixture('pdflib-sections.pdf');
+  const SECTION_FOOTERS = [
+    'Page 1 of 3', 'Page 2 of 3', 'Page 3 of 3',
+    'Page 1 of 1',
+    'Page 1 of 4', 'Page 2 of 4', 'Page 3 of 4', 'Page 4 of 4',
+  ];
 
   async function footersOf(pdf: Uint8Array): Promise<(string | undefined)[]> {
     return (await textsOf(pdf)).map((text) => text.split('\n').at(-1));
@@ -45,6 +50,44 @@ describe('a report with sections and "Page n of XX" footers', () => {
     expect(await footersOf(pdf)).toEqual(['1', '2', '3', '1', '1', '2', '3', '4'].map((n) => `Page ${n} of 8`));
   });
 
+  it('fills each footer with the page count of its section', async () => {
+    const template = await PdfTemplate.load(bytes, {
+      patterns: { total: /(?<=Page \d+ of )XX/ },   // only "XX" is rewritten
+    });
+    const sectionLength = sectionLengths(template);
+    const calls: PlaceholderMatch[] = [];
+
+    const { pdf, report } = await template.fill({
+      'Client Name': 'ACME Ltd',
+      total: (match) => {
+        calls.push(match);
+        return sectionLength(match.page);
+      },
+    });
+
+    expect(report.replaced.filter((item) => item.key === 'total')).toHaveLength(8);
+    expect(report.missingValues).toEqual([]);
+    expect(report.unusedValues).toEqual([]);
+    expect(await footersOf(pdf)).toEqual(SECTION_FOOTERS);
+    expect((await textsOf(pdf))[0]).toContain('Prepared for ACME Ltd');
+
+    expect(calls.map((call) => [call.index, call.count, call.page, call.text])).toEqual(
+      Array.from({ length: 8 }, (_, page) => [page, 8, page, 'XX']),
+    );
+  });
+
+  it('replaces the whole footer from its capture groups', async () => {
+    const template = await PdfTemplate.load(bytes, { patterns: { footer: /Page (?<n>\d+) of XX/ } });
+    const sectionLength = sectionLengths(template);
+    const { pdf } = await template.fill({
+      footer: ({ captures: [n], groups, page }) => {
+        expect(groups).toEqual({ n });
+        return `Page ${n} of ${sectionLength(page)}`;
+      },
+    });
+    expect(await footersOf(pdf)).toEqual(SECTION_FOOTERS);
+  });
+
   it('keeps every footer centred when "XX" becomes one digit', async () => {
     const template = await PdfTemplate.load(bytes, { patterns: { total: /(?<=Page \d+ of )XX/ } });
     const { pdf, report } = await template.fill({ total: sectionLengths(template)(0) });
@@ -61,6 +104,16 @@ describe('a report with sections and "Page n of XX" footers', () => {
       // pdf-lib measured the footer with kerning and drew it without, so it is 0.2 pt off the page centre.
       expect(Math.abs(centreAfter - 595 / 2)).toBeLessThan(0.25);
     }
+  });
+
+  it('gives the same footers on a second fill, which reads the PDF again', async () => {
+    const template = await PdfTemplate.load(bytes, { patterns: { total: /(?<=Page \d+ of )XX/ } });
+    const total = ({ page }: PlaceholderMatch) => sectionLengths(template)(page);
+    const first = await template.fill({ total });
+    const second = await template.fill({ total });
+    expect(await footersOf(first.pdf)).toEqual(SECTION_FOOTERS);
+    expect(await footersOf(second.pdf)).toEqual(SECTION_FOOTERS);
+    expect(second.report).toEqual(first.report);
   });
 
   it('finds the headings without making them placeholders', async () => {
@@ -80,11 +133,16 @@ describe('a report with sections and "Page n of XX" footers', () => {
     expect((await PdfTemplate.load(pdf)).find(/Section \d+/)).toEqual(found);
   });
 
-  it('trims whitespace from a match, so its label is the text it replaces', async () => {
+  it('trims whitespace from a match, so the text it gives is the text it replaces', async () => {
     const template = await PdfTemplate.load(bytes, { patterns: { total: /\s+XX/ } });
-    expect(template.placeholders().filter((item) => item.key === 'total').map((item) => item.label)).toEqual(Array(8).fill('XX'));
+    const texts: string[] = [];
+    const untouched = await template.fill({ 'Client Name': 'ACME Ltd', total: ({ text }) => (texts.push(text), text) });
+    expect(texts).toEqual(Array(8).fill('XX'));
+    expect(untouched.report.replaced.map((item) => item.key)).toEqual(['ClientName']);
+    expect(untouched.report.missingValues).toEqual([]);
+    expect((await PdfTemplate.load(untouched.pdf)).find(/Page \d+ of XX/)).toEqual(template.find(/Page \d+ of XX/));
 
-    const lowered = await template.fill({ total: 'xx' });
+    const lowered = await template.fill({ total: ({ text }) => text.toLowerCase() });
     // One space before "xx": the space the match started with was not replaced, and not doubled.
     expect(await footersOf(lowered.pdf)).toEqual(['1', '2', '3', '1', '1', '2', '3', '4'].map((n) => `Page ${n} of xx`));
     expect((await PdfTemplate.load(lowered.pdf)).searchText().map((text) => text.split('\n').at(-1))).toEqual(
@@ -206,23 +264,24 @@ describe('an invoice table', () => {
   }
 
   const AMOUNT = /\$([\d,]+)\.(\d{2})/;
+  const halved = ({ captures: [whole = '', cents = ''] }: PlaceholderMatch) => `€${(Number(`${whole.replaceAll(',', '')}.${cents}`) / 2).toFixed(2)}`;
 
   it('shows each cell on a line of its own in the search text', async () => {
     const template = await PdfTemplate.load(await invoice());
     expect(template.searchText()[0].split('\n').slice(0, 5)).toEqual(['Blue Widget', '12', '$1,250.00', '$15,000.00', 'Red Widget']);
   });
 
-  it('fills every amount and keeps the right edges with align end', async () => {
+  it('fills every amount from a function and keeps the right edges with align end', async () => {
     const template = await PdfTemplate.load(await invoice(), { patterns: { amount: AMOUNT } });
     expect(template.placeholders()).toHaveLength(7);
-    const { pdf, report } = await template.fill({ amount: '€0.00' }, { align: { amount: 'end' } });
+    const { pdf, report } = await template.fill({ amount: halved }, { align: { amount: 'end' } });
 
     expect(report.replaced.map((item) => item.alignment)).toEqual(Array(7).fill('end'));
     expect((await textsOf(pdf))[0].split('\n').map(compact)).toEqual([
-      'BlueWidget12€0.00€0.00',
-      'RedWidget3€0.00€0.00',
-      'GreenWidget40€0.00€0.00',
-      'Total€0.00',
+      'BlueWidget12€625.00€7500.00',
+      'RedWidget3€1.75€5.25',
+      'GreenWidget40€0.13€5.00',
+      'Total€7510.25',
     ]);
     const amounts = await locate(pdf, /€[\d.]+/, 7);
     for (const amount of amounts) {
@@ -231,10 +290,17 @@ describe('an invoice table', () => {
     }
   });
 
-  it('gives two occurrences for a row with two amounts', async () => {
-    const template = await PdfTemplate.load(await invoice(), { patterns: { amount: AMOUNT } });
+  it('gives two occurrences for a row with two amounts, and changing one column does not move the other', async () => {
+    const bytes = await invoice();
+    const template = await PdfTemplate.load(bytes, { patterns: { amount: AMOUNT } });
     const firstRow = template.placeholders().filter((item) => item.y === 300);
     expect(firstRow.map((item) => item.label)).toEqual(['$1,250.00', '$15,000.00']);
+
+    // Only the unit prices, which end at x = 400.
+    const { pdf, report } = await template.fill({ amount: (match) => (match.x < 400 ? 'on request' : match.text) });
+    expect(report.replaced).toHaveLength(3);
+    const totals = (await locate(bytes, AMOUNT, 7)).filter((item) => item.x > 400);
+    expect((await locate(pdf, AMOUNT, 4))).toEqual(totals);
   });
 
   it('cannot join a cell to the next one, and reports the rows where a pattern tried', async () => {
@@ -252,9 +318,20 @@ describe('an invoice table', () => {
   });
 });
 
+describe('a fill-in-the-blank form', () => {
+  it('fills blanks by their index, also a long blank with a short value', async () => {
+    const bytes = await makePdf([{ text: 'Name: ______________', x: 40, y: 300, size: 12 }, { text: 'Date: ___/___/______ (dd/mm/yyyy)', x: 40, y: 270, size: 12 }]);
+    const template = await PdfTemplate.load(bytes, { patterns: { blank: /_{3,}/ } });
+    expect(template.placeholders().map((item) => [item.label.length, item.y])).toEqual([[14, 300], [3, 270], [3, 270], [6, 270]]);
+
+    const { pdf } = await template.fill({ blank: ({ index }) => ['Ana', 18, 12, 2026][index] });
+    expect(await textsOf(pdf)).toEqual(['Name: Ana\nDate: 18/12/2026 (dd/mm/yyyy)']);
+  });
+});
+
 describe('patterns on the existing fixtures', () => {
   it.each(['pdflib-basic.pdf', 'chrome-gradient.pdf', 'inkscape-gradient.pdf', 'libreoffice-gradient.pdf', 'form-xobject.pdf'])(
-    'finds the same occurrences in %s with a pattern as with the delimiters',
+    'finds and fills the same occurrences in %s with a pattern as with the delimiters',
     async (name) => {
       const bytes = fixture(name);
       const delimited = await PdfTemplate.load(bytes);
@@ -262,6 +339,16 @@ describe('patterns on the existing fixtures', () => {
       const where = (template: PdfTemplate) => template.placeholders().map(({ page, x, y, fontName, fontSize }) => ({ page, x, y, fontName, fontSize }));
       expect(where(patterned)).toEqual(where(delimited));
       expect(patterned.warnings).toEqual([]);
+
+      const byKey = Object.fromEntries(Object.entries(certificateValues).map(([key, value]) => [compact(key), value]));
+      const expected = await delimited.fill(certificateValues, { fonts: testFonts });
+      const actual = await patterned.fill({ any: ({ text }) => byKey[compact(text).slice(1, -1)] }, { fonts: testFonts });
+      expect(actual.report.missingValues).toEqual([]);
+      expect(actual.report.replaced.map(({ page, font, alignment, scale }) => ({ page, font, alignment, scale })))
+        .toEqual(expected.report.replaced.map(({ page, font, alignment, scale }) => ({ page, font, alignment, scale })));
+      const filled = await PdfTemplate.load(actual.pdf);
+      expect(filled.pageTexts()).toEqual((await PdfTemplate.load(expected.pdf)).pageTexts());
+      expect(filled.find(/\S+/g)).toEqual((await PdfTemplate.load(expected.pdf)).find(/\S+/g));
     },
   );
 
@@ -280,7 +367,9 @@ describe('a match that starts or ends inside a ligature', () => {
     const matches = template.placeholders().filter((item) => item.key === 'start');
     expect(matches.map((item) => item.label)).toEqual(['Certif', 'Certif']);
 
-    const { pdf } = await template.fill({ start: 'Qual' }, { fonts: testFonts });
+    const texts: string[] = [];
+    const { pdf } = await template.fill({ start: ({ text }) => (texts.push(text), 'Qual') }, { fonts: testFonts });
+    expect(texts).toEqual(['Certif', 'Certif']);
     // The "fi" glyph was removed whole, and its "i" was written back after the value.
     expect((await textsOf(pdf))[0].split('\n').slice(1, 3)).toEqual(['Qualicado de Conclusão', 'Qualicamos que']);
 
@@ -360,8 +449,8 @@ describe('characters that take two UTF-16 code units', () => {
     expect(template.warnings).toEqual([]);
     expect(template.find(/./g).map((item) => item.text)).toEqual(['a', '😀', 'b']);
 
-    const { pdf } = await template.fill({ char: '-' });
-    expect(await textsOf(pdf)).toEqual(['---']);
+    const { pdf } = await template.fill({ char: ({ text }) => (text === '😀' ? '-' : text) });
+    expect(await textsOf(pdf)).toEqual(['a-b']);
   });
 
   it('keeps characters whole but still scans by code unit, unlike the u flag', async () => {
@@ -482,7 +571,9 @@ describe('pattern names and keys', () => {
   it('shares a key and its value between a pattern and a delimited placeholder of the same name', async () => {
     const bytes = await makePdf([{ text: '[date] or 01/02/2026', x: 40, y: 300 }]);
     const template = await PdfTemplate.load(bytes, { patterns: { date: /\d{2}\/\d{2}\/\d{4}/ } });
-    const { pdf } = await template.fill({ date: 'today' });
+    const calls: string[] = [];
+    const { pdf } = await template.fill({ date: ({ index, count, text }) => (calls.push(`${index}/${count} ${text}`), 'today') });
+    expect(calls).toEqual(['0/2 [date]', '1/2 01/02/2026']);
     expect(await textsOf(pdf)).toEqual(['today or today']);
   });
 
